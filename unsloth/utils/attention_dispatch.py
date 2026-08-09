@@ -319,6 +319,7 @@ def run_attention(
             context.seq_info,
             sliding_window = sliding_window,
             base_mask = context.causal_mask,
+            total_tokens = K.shape[-2],
         )
 
         Q_t = Q.transpose(1, 2)
@@ -382,6 +383,7 @@ def run_attention(
                 dtype = Q.dtype,
                 device = Q.device,
                 sliding_window = sliding_window,
+                total_tokens = K.shape[-2],
             )
         else:
             q_len_local = Q.shape[-2]
