@@ -77,7 +77,10 @@ def test_sdpa_packed_attention_mask_covers_a_padded_flattened_row():
 
     query = torch.randn(1, 1, 8, 4)
     out = torch.nn.functional.scaled_dot_product_attention(
-        query, torch.randn(1, 1, 8, 4), torch.randn(1, 1, 8, 4), attn_mask = mask,
+        query,
+        torch.randn(1, 1, 8, 4),
+        torch.randn(1, 1, 8, 4),
+        attn_mask = mask,
     )
     assert out.shape == (1, 1, 8, 4)
     assert not torch.isnan(out).any()
@@ -86,11 +89,16 @@ def test_sdpa_packed_attention_mask_covers_a_padded_flattened_row():
 def test_sdpa_packed_attention_mask_unpadded_is_unchanged():
     seq_info = _make_seq_info([3, 4])
     without = packing_utils.build_sdpa_packed_attention_mask(
-        seq_info, dtype = torch.float32, device = torch.device("cpu"),
+        seq_info,
+        dtype = torch.float32,
+        device = torch.device("cpu"),
     )
     packing_utils._SDPA_MASK_CACHE.clear()
     exact = packing_utils.build_sdpa_packed_attention_mask(
-        seq_info, dtype = torch.float32, device = torch.device("cpu"), total_tokens = 7,
+        seq_info,
+        dtype = torch.float32,
+        device = torch.device("cpu"),
+        total_tokens = 7,
     )
 
     assert without.shape == (1, 1, 7, 7)

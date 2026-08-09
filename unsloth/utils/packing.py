@@ -543,10 +543,7 @@ def get_packed_info_from_kwargs(
     return result
 
 
-def _with_padding_segment(
-    lengths: Tuple[int, ...],
-    total_tokens: Optional[int],
-) -> Tuple[int, ...]:
+def _with_padding_segment(lengths: Tuple[int, ...], total_tokens: Optional[int]) -> Tuple[int, ...]:
     """Cover the pad the collator appended after these lengths were collected.
 
     TRL flattens a padding-free batch into one row and only then pads it out to
