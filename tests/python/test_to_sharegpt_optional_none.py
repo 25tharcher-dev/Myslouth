@@ -115,11 +115,10 @@ def _load_to_sharegpt():
 
 def _alpaca():
     from datasets import Dataset
-
     return Dataset.from_dict(
         {
-            "instruction" : ["What is 2+2?", "Capital of France?"],
-            "output"      : ["4", "Paris"],
+            "instruction": ["What is 2+2?", "Capital of France?"],
+            "output": ["4", "Paris"],
         }
     )
 
@@ -138,15 +137,15 @@ def test_default_merged_prompt_with_renamed_columns():
     from datasets import Dataset
 
     to_sharegpt = _load_to_sharegpt()
-    dataset = Dataset.from_dict({"Query" : ["123?"], "Answer" : ["456"]})
+    dataset = Dataset.from_dict({"Query": ["123?"], "Answer": ["456"]})
     converted = to_sharegpt(
         dataset,
         merged_column_name = "Query",
         output_column_name = "Answer",
     )
     assert converted[0]["conversations"] == [
-        {"from" : "human", "value" : "123?"},
-        {"from" : "gpt",   "value" : "456"},
+        {"from": "human", "value": "123?"},
+        {"from": "gpt", "value": "456"},
     ]
 
 
@@ -154,9 +153,7 @@ def test_explicit_merged_prompt_still_merges():
     from datasets import Dataset
 
     to_sharegpt = _load_to_sharegpt()
-    dataset = Dataset.from_dict(
-        {"instruction" : ["Sum"], "input" : ["2+2"], "output" : ["4"]}
-    )
+    dataset = Dataset.from_dict({"instruction": ["Sum"], "input": ["2+2"], "output": ["4"]})
     converted = to_sharegpt(dataset, merged_prompt = "{instruction}\n{input}")
     assert converted[0]["conversations"][0]["value"] == "Sum\n2+2"
 
@@ -165,7 +162,7 @@ def test_missing_input_column_says_which_column_is_missing():
     from datasets import Dataset
 
     to_sharegpt = _load_to_sharegpt()
-    dataset = Dataset.from_dict({"prompt" : ["hi"], "output" : ["yo"]})
+    dataset = Dataset.from_dict({"prompt": ["hi"], "output": ["yo"]})
     try:
         to_sharegpt(dataset)
     except KeyError as error:
