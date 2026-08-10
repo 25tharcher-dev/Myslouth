@@ -10,7 +10,7 @@ Opt-in (``RAG_EMBED_BACKEND=llama-server``). Runs a dedicated
 Device is ``auto`` (GPU when present, else CPU, falling back to CPU if a GPU start
 fails); ``RAG_EMBED_DEVICE`` forces it. We call only llama_cpp's *static* helpers
 (no torch), copying the instance-coupled bits locally, since constructing a
-``LlamaCppBackend`` runs an ``__init__`` reaper that kills any Studio llama-server
+``LlamaCppBackend`` runs an ``__init__`` reaper that kills any Unsloth llama-server
 -- so each request re-spawns ours if it died (self-heal).
 """
 
@@ -30,7 +30,7 @@ import numpy as np
 
 from utils.native_path_leases import child_env_without_native_path_secret
 from utils.subprocess_compat import windows_hidden_subprocess_kwargs
-from utils.process_lifetime import child_popen_kwargs
+from utils.process_lifetime import adopt_pid, child_popen_kwargs, forget_pid
 
 from . import config
 
@@ -103,6 +103,8 @@ class LlamaServerBackend:
                 [binary, "--help"],
                 capture_output = True,
                 text = True,
+                encoding = "utf-8",
+                errors = "replace",
                 timeout = 30,
                 **windows_hidden_subprocess_kwargs(),
             )
@@ -188,7 +190,14 @@ class LlamaServerBackend:
         match = [f for f in files if variant in f.lower()] or files
         filename = sorted(match, key = len)[0]
         logger.info("resolving GGUF embedder %s/%s", repo, filename)
-        self._model_path = hf_hub_download(repo_id = repo, filename = filename, token = token)
+        from utils.hf_cache_settings import active_hf_hub_cache
+
+        self._model_path = hf_hub_download(
+            repo_id = repo,
+            filename = filename,
+            token = token,
+            cache_dir = active_hf_hub_cache(),
+        )
         self._model_repo = desired
         self._dim = None
         return self._model_path
@@ -324,11 +333,16 @@ class LlamaServerBackend:
             stdout = subprocess.PIPE,
             stderr = subprocess.STDOUT,
             text = True,
+            encoding = "utf-8",
+            errors = "replace",
             env = env,
             **windows_hidden_subprocess_kwargs(),
             **child_popen_kwargs(),
         )
         self._process = proc
+        # Long-lived, and child_popen_kwargs() is empty on macOS, so the crash
+        # record is the only thing that can reap it after a force quit.
+        adopt_pid(proc.pid)
         self._port = port
         self._stdout_thread = threading.Thread(
             target = self._drain_stdout,
@@ -414,6 +428,10 @@ class LlamaServerBackend:
         except Exception as e:  # noqa: BLE001
             logger.warning("error killing llama-server embedder: %s", e)
         finally:
+            # Only once it is confirmed gone: a survivor must stay recorded so
+            # the next startup sweep can reap it.
+            if proc.poll() is not None:
+                forget_pid(proc.pid)
             self._process = None
             if self._stdout_thread is not None:
                 self._stdout_thread.join(timeout = 2)
