@@ -708,6 +708,18 @@ def _set_attn_impl(config, impl):
     return impl
 
 
+def builds_remote_code_class(auto_model, config, trust_remote_code):
+    # transformers builds the repo's own class rather than the mapped one when remote code is
+    # trusted and the config routes this auto class to it (auto_factory's `has_remote_code`).
+    # resolve_model_class can still return a class here, because _LazyAutoMapping is keyed on the
+    # config class __name__ and a repo is free to reuse a built-in one, so callers that read
+    # capability flags must not believe the class they get back.
+    if not trust_remote_code:
+        return False
+    auto_map = getattr(config, "auto_map", None)
+    return isinstance(auto_map, dict) and getattr(auto_model, "__name__", "") in auto_map
+
+
 def resolve_model_class(auto_model, config):
     mapping = getattr(auto_model, "_model_mapping", {})
     try:

@@ -34,6 +34,7 @@ from ._utils import (
     _prepare_model_for_qat,
     resolve_model_class,
     resolve_attention_implementation,
+    builds_remote_code_class,
     _get_text_only_config,
     _is_family_text_decoder,
     _config_get,
@@ -1122,6 +1123,11 @@ class FastBaseModel:
                 revision = _revision,
             )
         model_class = resolve_model_class(auto_model, auto_config)
+        if builds_remote_code_class(auto_model, auto_config, trust_remote_code):
+            # The class being built is the repo's own, which need not declare support for any
+            # implementation, and transformers raises instead of falling back. Nothing about the
+            # mapped class describes it, so eager is the only safe pick.
+            model_class, supports_sdpa = None, False
         attn_impl = resolve_attention_implementation(
             model_class,
             auto_config,
