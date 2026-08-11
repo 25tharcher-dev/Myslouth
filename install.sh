@@ -3686,7 +3686,15 @@ case "$_torch_index_leaf" in
         TORCHVISION_CONSTRAINT="torchvision>=0.26.0,<0.27.0"
         TORCHAUDIO_CONSTRAINT="torchaudio>=2.11.0,<2.12.0"
         ;;
-    # CUDA cu12x/cu13x indexes ship torch 2.11.x: widen the ceiling to <2.12.0 (matches
+    # PR #6982's reason for existing: the modern CUDA indexes ship torch 2.11, and a
+    # widened CEILING alone (torch>=2.4,<2.12.0, below) leaves a resolver free to land
+    # 2.10 -- on which torchao 0.17's cpp extensions do not load. Pin the FLOOR on the
+    # three indexes verified to carry 2.11 wheels. Older CUDA (cu124/cu118) keeps the
+    # range below, because torch 2.11 publishes nothing there.
+    cu126|cu128|cu130)
+        TORCH_CONSTRAINT="torch>=2.11.0,<2.12.0"
+        ;;
+    # Remaining CUDA cu12x/cu13x indexes: widen the ceiling to <2.12.0 (matches
     # _CUDA_TORCH_PKG_SPEC) and widen the companions with it so the trio stays paired.
     cu[0-9]*)
         TORCH_CONSTRAINT="torch>=2.4,<2.12.0"
@@ -3702,6 +3710,22 @@ case "$_torch_index_leaf" in
         TORCHAUDIO_CONSTRAINT="torchaudio>=2.6,<2.11.0"
         ;;
 esac
+
+# torch 2.11 is cp310+: it publishes no cp39 wheels on any index. A venv built with
+# --python 3.9 (or reused from an older install) would resolve nothing against the
+# floors just set, so relax it back to the default range, which still has cp39
+# wheels. Kept from PR #6982 -- the leaf table above superseded that PR's per-URL
+# case, but not this guard, and the two are independent.
+_venv_py_minor=$("$VENV_DIR/bin/python" -c 'import sys; print(sys.version_info.minor)' 2>/dev/null || echo 0)
+if [ "${_venv_py_minor:-0}" -lt 10 ] 2>/dev/null; then
+    case "$TORCH_CONSTRAINT" in
+        *2.11.0*)
+            TORCH_CONSTRAINT="torch>=2.4,<2.11.0"
+            TORCHVISION_CONSTRAINT="torchvision>=0.19,<0.26.0"
+            TORCHAUDIO_CONSTRAINT="torchaudio>=2.4,<2.11.0"
+            ;;
+    esac
+fi
 
 # A pinned custom/unknown-leaf index (/simple, /current, /cu128-private) has no curated
 # companion set, so bound torchvision/torchaudio to the same <2.11 range the Python path pins

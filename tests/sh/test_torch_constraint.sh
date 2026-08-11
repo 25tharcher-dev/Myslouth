@@ -147,6 +147,46 @@ _leaf_case=$(grep -c 'case "\$_torch_index_leaf" in' "$INSTALL_SH" || true)
 _has_leaf_constraint=$([ "$_leaf_case" -ge 2 ] && echo "yes" || echo "no")
 assert_eq "constraint case anchors on _torch_index_leaf" "yes" "$_has_leaf_constraint"
 
+# The CUDA 12.6+/13 indexes (cu126/cu128/cu130) must pin the FLOOR at torch 2.11.
+#
+# This asserts behaviour, not spelling. It used to grep for the `*/cu126)` URL patterns
+# this PR introduced; main has since replaced that with a `case "$_torch_index_leaf"`
+# table whose generic `cu[0-9]*` arm only widens the CEILING (torch>=2.4,<2.12.0). That
+# leaves a resolver free to land 2.10, which is the outcome this PR exists to prevent --
+# torchao 0.17's cpp extensions do not load on 2.10 -- so the floor is re-pinned for the
+# three indexes verified to carry 2.11 wheels, and checked here by running the real case
+# block rather than matching its text.
+_CASE_BLOCK=$(mktemp)
+sed -n '/^case "\$_torch_index_leaf" in$/,/^esac$/p' "$INSTALL_SH" > "$_CASE_BLOCK"
+
+_leaf_constraint() {  # leaf -> resulting TORCH_CONSTRAINT
+    bash -c "
+        _torch_index_leaf='$1'
+        TORCH_CONSTRAINT='torch>=2.4,<2.11.0'
+        TORCHVISION_CONSTRAINT='torchvision>=0.19,<0.26.0'
+        TORCHAUDIO_CONSTRAINT='torchaudio>=2.4,<2.11.0'
+        OS=linux
+        . '$_CASE_BLOCK'
+        printf '%s' \"\$TORCH_CONSTRAINT\"
+    "
+}
+
+for _tag in cu126 cu128 cu130; do
+    assert_eq "${_tag} pins the torch 2.11 floor" "torch>=2.11.0,<2.12.0" "$(_leaf_constraint "$_tag")"
+done
+# Older CUDA has no 2.11 wheels, so it must NOT be floored -- the guard this PR's
+# description calls out explicitly.
+for _tag in cu124 cu118; do
+    assert_not_contains "${_tag} is not floored at 2.11" "$(_leaf_constraint "$_tag")" "torch>=2.11.0"
+done
+rm -f "$_CASE_BLOCK"
+
+# torch 2.11 is cp310+ (no cp39 wheels on any index), so a 3.9 venv must fall back to the
+# default range. main's table has no such guard, so this PR's gate is kept -- relocated
+# after the table rather than wrapping it, since the table now sets companions too.
+_count=$(grep -cF '"${_venv_py_minor:-0}" -lt 10' "$INSTALL_SH" || true)
+assert_eq "torch 2.11 floors relaxed for a pre-3.10 venv" "1" "$_count"
+
 echo ""
 echo "=== Structural: tokenizers in no-torch-runtime.txt ==="
 
