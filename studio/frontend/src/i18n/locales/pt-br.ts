@@ -947,6 +947,15 @@ export const ptBR = {
       importedOneChat: "1 conversa foi importada para Recentes.",
       importedChatCount: "{count} conversas foram importadas para Recentes.",
       importFailed: "Falha na importação.",
+      importFromCursor: "Importar do Cursor",
+      importFromCursorDescription:
+        "Copie suas conversas do Cursor para o Studio, agrupadas por projeto.",
+      importingAction: "Importando...",
+      importCursorNoChats: "Nenhuma conversa do Cursor encontrada.",
+      importedCursorOneChat: "1 conversa importada do Cursor.",
+      importedCursorChatCount:
+        "{count} conversas importadas do Cursor.",
+      cursorUpToDate: "As conversas do Cursor já estão atualizadas.",
       clearHistory: "Limpar histórico de chat",
       clearHistoryDescription: "Exclui o histórico de chat deste dispositivo.",
       clearAction: "Limpar",
