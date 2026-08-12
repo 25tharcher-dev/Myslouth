@@ -134,6 +134,14 @@ def cross_venv(tmp_path, monkeypatch):
         managed_distributions = None,
         extra_requirement = "",
         with_manifest = True,
+        duplicate_versions = (),
+        inactive_duplicate_version = "",
+        unresolved_active_paths = False,
+        malformed_unrelated_metadata = False,
+        malformed_core_metadata = False,
+        nameless_core_metadata = False,
+        versionless_core_metadata = False,
+        editable_requirements = False,
     ):
         caller = tmp_path / "caller_venv"
         caller_site = _make_venv(caller, unsloth_version = caller_version, distributions = [])
@@ -148,11 +156,75 @@ def cross_venv(tmp_path, monkeypatch):
         )
         if with_manifest:
             _write_manifest(managed, managed_site, managed_version)
+        for index, version in enumerate(duplicate_versions):
+            dist_info = managed_site / f"unsloth_duplicate_{index}-{version}.dist-info"
+            dist_info.mkdir()
+            (dist_info / "METADATA").write_text(
+                f"Metadata-Version: 2.1\nName: unsloth\nVersion: {version}\n",
+                encoding = "utf-8",
+            )
+        if inactive_duplicate_version:
+            inactive_site = managed / "lib" / "python3.10" / "site-packages"
+            dist_info = inactive_site / f"unsloth-{inactive_duplicate_version}.dist-info"
+            dist_info.mkdir(parents = True)
+            (dist_info / "METADATA").write_text(
+                "Metadata-Version: 2.1\n"
+                "Name: unsloth\n"
+                f"Version: {inactive_duplicate_version}\n",
+                encoding = "utf-8",
+            )
+        if unresolved_active_paths:
+            (managed / "lib" / "python3.10" / "site-packages").mkdir(parents = True)
+        if malformed_unrelated_metadata:
+            malformed = managed_site / "unrelated-1.0.dist-info"
+            malformed.mkdir()
+            (malformed / "METADATA").write_bytes(b"\xff\xfe")
+        if malformed_core_metadata:
+            malformed = managed_site / "unsloth-2.0.dist-info"
+            malformed.mkdir()
+            (malformed / "METADATA").write_bytes(b"\xff\xfe")
+        if nameless_core_metadata:
+            nameless = managed_site / "unsloth-2.0.dist-info"
+            nameless.mkdir()
+            (nameless / "METADATA").write_text(
+                "Metadata-Version: 2.1\nVersion: 2.0\n", encoding = "utf-8"
+            )
+        if versionless_core_metadata:
+            versionless = managed_site / "unsloth-2.0.dist-info"
+            versionless.mkdir()
+            (versionless / "METADATA").write_text(
+                "Metadata-Version: 2.1\nName: unsloth\n", encoding = "utf-8"
+            )
+        checkout_requirements = None
+        if editable_requirements:
+            checkout_studio = tmp_path / "checkout" / "studio"
+            shutil.move(str(managed_site / "studio"), checkout_studio)
+            checkout_requirements = checkout_studio / "backend" / "requirements"
+            executable = managed / "bin" / "python"
+            executable.parent.mkdir(parents = True, exist_ok = True)
+            executable.write_text("probe placeholder", encoding = "utf-8")
 
         (caller_site / "unsloth_cli").mkdir(parents = True)
         shutil.copy(DEPS_PATH, caller_site / "unsloth_cli" / "_studio_deps.py")
         monkeypatch.setattr(sys, "prefix", str(caller))
         deps = _load(caller_site / "unsloth_cli" / "_studio_deps.py", "studio_deps_cross_venv")
+        if checkout_requirements is not None:
+
+            def editable_paths(args, **_kwargs):
+                if "sysconfig" in args[-1]:
+                    return json.dumps([str(managed_site), str(managed_site)])
+                return json.dumps(str(checkout_requirements))
+
+            monkeypatch.setattr(deps.subprocess, "check_output", editable_paths)
+        if inactive_duplicate_version:
+            executable = managed / "bin" / "python"
+            executable.parent.mkdir(parents = True)
+            executable.write_text("probe placeholder", encoding = "utf-8")
+
+            def active_paths(*_args, **_kwargs):
+                return json.dumps([str(managed_site), str(managed_site)])
+
+            monkeypatch.setattr(deps.subprocess, "check_output", active_paths)
         return deps.install_state(extra_roots = (managed,))
 
     return build
@@ -188,6 +260,71 @@ def test_an_unfinished_managed_install_is_still_reported_incomplete(cross_venv):
     state = cross_venv(with_manifest = False)
     assert state["ok"] is False
     assert state["reason"] == "studio_install_incomplete"
+
+
+@pytest.mark.parametrize("duplicate_version", ["2026.6.1", "2026.5.9"])
+def test_duplicate_metadata_in_a_foreign_managed_venv_is_not_collapsed(
+    cross_venv, duplicate_version
+):
+    state = cross_venv(duplicate_versions = (duplicate_version,))
+
+    assert state["ok"] is False
+    assert state["manifest_ok"] is False
+    assert state["reason"] == "studio_install_metadata_conflict"
+
+
+def test_inactive_python_site_packages_do_not_create_a_foreign_conflict(cross_venv):
+    state = cross_venv(inactive_duplicate_version = "2025.1.1")
+
+    assert state["ok"] is True, state
+    assert state["reason"] is None
+
+
+def test_unresolved_foreign_site_packages_fail_closed(cross_venv):
+    state = cross_venv(unresolved_active_paths = True)
+
+    assert state["ok"] is False
+    assert state["manifest_ok"] is False
+    assert state["deps_ok"] is False
+    assert state["reason"] == "studio_install_incomplete"
+
+
+def test_malformed_unrelated_foreign_metadata_does_not_hide_valid_records(cross_venv):
+    state = cross_venv(malformed_unrelated_metadata = True)
+
+    assert state["ok"] is True, state
+    assert state["reason"] is None
+
+
+def test_malformed_core_metadata_is_a_foreign_conflict(cross_venv):
+    state = cross_venv(malformed_core_metadata = True)
+
+    assert state["ok"] is False
+    assert state["manifest_ok"] is False
+    assert state["reason"] == "studio_install_metadata_conflict"
+
+
+def test_nameless_core_metadata_is_a_foreign_conflict(cross_venv):
+    state = cross_venv(nameless_core_metadata = True)
+
+    assert state["ok"] is False
+    assert state["manifest_ok"] is False
+    assert state["reason"] == "studio_install_metadata_conflict"
+
+
+def test_versionless_core_metadata_is_a_foreign_conflict(cross_venv):
+    state = cross_venv(versionless_core_metadata = True)
+
+    assert state["ok"] is False
+    assert state["manifest_ok"] is False
+    assert state["reason"] == "studio_install_metadata_conflict"
+
+
+def test_editable_foreign_install_follows_its_requirements_checkout(cross_venv):
+    state = cross_venv(editable_requirements = True)
+
+    assert state["ok"] is True, state
+    assert state["reason"] is None
 
 
 # ── import name vs distribution name ─────────────────────────────────

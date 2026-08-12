@@ -5,6 +5,7 @@ from __future__ import annotations
 import ast
 import contextlib
 import importlib
+import inspect
 import io
 import os
 import re
@@ -767,3 +768,233 @@ class TestBuildPipCmdUpgradeIntent:
     def test_commands_without_the_flag_are_untouched(self):
         cmd = ips._build_pip_cmd(("--no-cache-dir", "somepackage"))
         assert cmd == [sys.executable, "-m", "pip", "install", "--no-cache-dir", "somepackage"]
+
+
+class TestDuplicateCoreMetadataRepair:
+    def test_invalid_metadata_is_removed_before_pip_uninstall(self, tmp_path, monkeypatch):
+        malformed = tmp_path / "unsloth-2026.8.12.dist-info"
+        malformed.mkdir()
+        (malformed / "METADATA").write_bytes(b"\xff\xfe")
+        probes = iter((["", "2026.8.15"], ["2026.8.15"], [], ["2026.8.15"]))
+        commands = []
+
+        monkeypatch.setattr(
+            ips.install_manifest,
+            "installed_versions",
+            lambda _name: next(probes),
+        )
+        monkeypatch.setattr(
+            ips.install_manifest,
+            "invalid_metadata_paths",
+            lambda _name: [malformed],
+        )
+        monkeypatch.setattr(ips, "_step", lambda *a, **k: None)
+        monkeypatch.setattr(ips.importlib, "invalidate_caches", lambda: None)
+
+        def record_run(label, cmd):
+            assert not malformed.exists()
+            commands.append((label, cmd))
+
+        monkeypatch.setattr(ips, "run", record_run)
+        monkeypatch.setattr(ips, "pip_install", lambda *a, **k: None)
+
+        assert ips._repair_duplicate_core_metadata(("unsloth",)) is True
+        assert not malformed.exists()
+        assert [command for _label, command in commands] == [
+            [sys.executable, "-m", "pip", "uninstall", "-y", "unsloth"]
+        ]
+
+    def test_every_duplicate_record_is_uninstalled_before_reinstall(self, monkeypatch):
+        probes = {
+            "unsloth": iter(
+                (
+                    ["2026.8.12", "2026.8.15"],
+                    ["2026.8.15"],
+                    [],
+                    ["2026.8.15"],
+                )
+            ),
+            "unsloth-zoo": iter((["2026.8.10"],)),
+        }
+        installs = []
+        invalidations = []
+        commands = []
+
+        monkeypatch.setattr(
+            ips.install_manifest,
+            "installed_versions",
+            lambda name: next(probes[name]),
+        )
+        monkeypatch.setattr(ips, "_step", lambda *a, **k: None)
+        monkeypatch.setattr(ips.importlib, "invalidate_caches", lambda: invalidations.append(True))
+        monkeypatch.setattr(
+            ips,
+            "run",
+            lambda label, cmd: commands.append((label, cmd)),
+        )
+        monkeypatch.setattr(
+            ips,
+            "pip_install",
+            lambda label, *args, **kwargs: installs.append((label, args, kwargs)),
+        )
+
+        assert ips._repair_duplicate_core_metadata(("unsloth", "unsloth-zoo")) is True
+        assert [command for _label, command in commands] == [
+            [sys.executable, "-m", "pip", "uninstall", "-y", "unsloth"],
+            [sys.executable, "-m", "pip", "uninstall", "-y", "unsloth"],
+        ]
+        assert len(installs) == 1
+        assert installs[0][1] == ("--no-cache-dir", "--no-deps", "--force-reinstall", "unsloth")
+        assert len(invalidations) == 3
+
+    def test_repair_fails_when_uninstall_does_not_remove_a_record(self, monkeypatch, capsys):
+        probes = iter(
+            (
+                ["2026.8.12", "2026.8.15"],
+                ["2026.8.12", "2026.8.15"],
+            )
+        )
+        monkeypatch.setattr(
+            ips.install_manifest,
+            "installed_versions",
+            lambda _name: next(probes),
+        )
+        monkeypatch.setattr(ips, "_step", lambda *a, **k: None)
+        monkeypatch.setattr(ips, "run", lambda *a, **k: None)
+        installs = []
+        monkeypatch.setattr(ips, "pip_install", lambda *a, **k: installs.append((a, k)))
+
+        assert ips._repair_duplicate_core_metadata(("unsloth",)) is False
+        assert installs == []
+        assert "could not remove every metadata record" in capsys.readouterr().err
+
+    @pytest.mark.parametrize(
+        "duplicate, overlay_args",
+        [
+            ("unsloth", ("--no-cache-dir", "--no-deps", "-e", "/src/unsloth")),
+            (
+                "unsloth-zoo",
+                (
+                    "--no-cache-dir",
+                    "--no-deps",
+                    "--force-reinstall",
+                    "unsloth-zoo @ git+https://github.com/unslothai/unsloth-zoo",
+                ),
+            ),
+        ],
+    )
+    def test_local_repair_restores_only_the_source_it_replaced(
+        self, monkeypatch, duplicate, overlay_args
+    ):
+        probes = {
+            name: iter((["old", "new"], ["new"], [], ["new"]) if name == duplicate else (["new"],))
+            for name in ("unsloth", "unsloth-zoo")
+        }
+        installs = []
+
+        monkeypatch.setattr(
+            ips.install_manifest,
+            "installed_versions",
+            lambda name: next(probes[name]),
+        )
+        monkeypatch.setattr(ips, "_step", lambda *a, **k: None)
+        monkeypatch.setattr(ips.importlib, "invalidate_caches", lambda: None)
+        monkeypatch.setattr(ips, "run", lambda *a, **k: None)
+        monkeypatch.setattr(
+            ips,
+            "pip_install",
+            lambda label, *args, **kwargs: installs.append((label, args, kwargs)),
+        )
+
+        assert ips._repair_duplicate_core_metadata(
+            ("unsloth", "unsloth-zoo"), local_repo = "/src/unsloth"
+        )
+        assert len(installs) == 1
+        assert installs[0][1] == overlay_args
+        assert installs[0][2]["constrain"] is False
+
+    def test_install_pass_hands_local_provenance_to_duplicate_repair(self):
+        source = inspect.getsource(ips.install_python_stack)
+        assert "local_repo=local_repo" in source.replace(" ", "")
+
+    def test_local_repair_reinstalls_a_custom_package_from_its_normal_source(self, monkeypatch):
+        probes = iter((["old", "new"], ["new"], [], ["new"]))
+        installs = []
+
+        monkeypatch.setattr(
+            ips.install_manifest,
+            "installed_versions",
+            lambda _name: next(probes),
+        )
+        monkeypatch.setattr(ips, "_step", lambda *a, **k: None)
+        monkeypatch.setattr(ips.importlib, "invalidate_caches", lambda: None)
+        monkeypatch.setattr(ips, "run", lambda *a, **k: None)
+        monkeypatch.setattr(
+            ips,
+            "pip_install",
+            lambda label, *args, **kwargs: installs.append((label, args, kwargs)),
+        )
+
+        assert ips._repair_duplicate_core_metadata(("custom-package",), local_repo = "/src/unsloth")
+        assert len(installs) == 1
+        assert installs[0][1] == (
+            "--no-cache-dir",
+            "--no-deps",
+            "--force-reinstall",
+            "custom-package",
+        )
+
+    def test_ci_repair_restores_only_the_candidate_unsloth_checkout(self, monkeypatch):
+        probes = {
+            "unsloth": iter((["old", "new"], ["new"], [], ["new"])),
+            "unsloth-zoo": iter((["new"],)),
+        }
+        installs = []
+
+        monkeypatch.setattr(
+            ips.install_manifest,
+            "installed_versions",
+            lambda name: next(probes[name]),
+        )
+        monkeypatch.setattr(ips, "_step", lambda *a, **k: None)
+        monkeypatch.setattr(ips.importlib, "invalidate_caches", lambda: None)
+        monkeypatch.setattr(ips, "run", lambda *a, **k: None)
+        monkeypatch.setattr(
+            ips,
+            "pip_install",
+            lambda label, *args, **kwargs: installs.append((label, args, kwargs)),
+        )
+
+        assert ips._repair_duplicate_core_metadata(
+            ("unsloth", "unsloth-zoo"), ci_source_overlay = "/src/candidate"
+        )
+        assert len(installs) == 1
+        assert installs[0][1] == ("--no-cache-dir", "--no-deps", "-e", "/src/candidate")
+        assert installs[0][2]["constrain"] is False
+
+    def test_ci_overlay_is_wired_into_duplicate_repair(self):
+        source = inspect.getsource(ips.install_python_stack).replace(" ", "")
+        assert 'os.environ.get("UNSLOTH_CI_SOURCE_OVERLAY","")' in source
+        assert "ci_source_overlay=ci_source_overlay" in source
+
+    def test_normal_local_overlay_still_applies_both_sources(self, monkeypatch):
+        installs = []
+        monkeypatch.setattr(ips, "_step", lambda *a, **k: None)
+        monkeypatch.setattr(
+            ips,
+            "pip_install",
+            lambda label, *args, **kwargs: installs.append((label, args, kwargs)),
+        )
+
+        ips._overlay_local_core_packages("/src/unsloth")
+
+        assert [call[1] for call in installs] == [
+            ("--no-cache-dir", "--no-deps", "-e", "/src/unsloth"),
+            (
+                "--no-cache-dir",
+                "--no-deps",
+                "--force-reinstall",
+                "unsloth-zoo @ git+https://github.com/unslothai/unsloth-zoo",
+            ),
+        ]
+        assert all(call[2]["constrain"] is False for call in installs)

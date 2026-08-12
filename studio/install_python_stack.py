@@ -12,6 +12,7 @@ activated. Expects `pip` and `python` on PATH to point at the venv.
 from __future__ import annotations
 
 import glob
+import importlib
 import importlib.util
 import json
 import os
@@ -3860,6 +3861,113 @@ def _shared_base_requirements() -> Path | None:
     return None
 
 
+def _overlay_local_core_package(name: str, local_repo: str) -> bool:
+    """Install one core package from the source selected by --local."""
+    canonical = re.sub(r"[-_.]+", "-", name).lower()
+    if canonical == "unsloth":
+        step_label = f"overlaying local repo (editable): {local_repo}"
+        install_label = "Overlaying local repo (editable)"
+        args = ("-e", local_repo)
+    elif canonical == "unsloth-zoo":
+        step_label = "overlaying unsloth-zoo from git main"
+        install_label = "Overlaying unsloth-zoo from git main"
+        args = ("--force-reinstall", "unsloth-zoo @ git+https://github.com/unslothai/unsloth-zoo")
+    else:
+        return False
+    _step(_LABEL, step_label)
+    pip_install(install_label, "--no-cache-dir", "--no-deps", *args, constrain = False)
+    return True
+
+
+def _overlay_local_core_packages(local_repo: str) -> None:
+    for name in ("unsloth", "unsloth-zoo"):
+        _overlay_local_core_package(name, local_repo)
+
+
+def _repair_duplicate_core_metadata(
+    package_names: "tuple[str, ...]",
+    *,
+    local_repo: str = "",
+    ci_source_overlay: str = "",
+) -> bool:
+    """Reinstall managed core packages whose metadata has more than one record.
+
+    Remove invalid records directly because pip cannot parse them. Then repeat
+    a dependency-free uninstall until no valid record remains, because pip's
+    force-reinstall only uninstalls the one record its finder selects. The
+    requested source can then be installed without asking a resolver to replace
+    the existing torch build. The normal dependency pass still follows this
+    repair.
+    """
+    duplicates: list[tuple[str, int]] = []
+    seen: set[str] = set()
+    for name in package_names:
+        canonical = re.sub(r"[-_.]+", "-", name).lower()
+        if canonical in seen:
+            continue
+        seen.add(canonical)
+        versions = install_manifest.installed_versions(name)
+        record_count = len(versions)
+        if install_manifest.metadata_conflict(versions):
+            duplicates.append((name, record_count))
+
+    repaired: list[str] = []
+    for name, record_count in duplicates:
+        _step(_LABEL, f"duplicate metadata for {name} detected; reinstalling it", _dim)
+        invalid_paths = install_manifest.invalid_metadata_paths(name)
+        for path in invalid_paths:
+            try:
+                shutil.rmtree(path)
+            except OSError:
+                _safe_print(
+                    _red(f"   could not remove invalid metadata for {name}: {path}"),
+                    file = sys.stderr,
+                )
+                return False
+        if invalid_paths:
+            importlib.invalidate_caches()
+            record_count = len(install_manifest.installed_versions(name))
+        while record_count:
+            run(
+                f"Removing an installed metadata record for {name}",
+                [sys.executable, "-m", "pip", "uninstall", "-y", name],
+            )
+            importlib.invalidate_caches()
+            remaining = len(install_manifest.installed_versions(name))
+            if remaining >= record_count:
+                _safe_print(
+                    _red(f"   could not remove every metadata record for {name}"),
+                    file = sys.stderr,
+                )
+                return False
+            record_count = remaining
+
+        canonical = re.sub(r"[-_.]+", "-", name).lower()
+        source_repo = local_repo or (ci_source_overlay if canonical == "unsloth" else "")
+        # Installer handoffs may already have applied a local or CI source.
+        # Restore that provenance now that no ambiguous record remains.
+        restored = source_repo and _overlay_local_core_package(name, source_repo)
+        if not restored:
+            pip_install(
+                f"Repairing duplicate metadata for {name}",
+                "--no-cache-dir",
+                "--no-deps",
+                "--force-reinstall",
+                name,
+            )
+        repaired.append(name)
+
+    importlib.invalidate_caches()
+    remaining = [name for name in repaired if not install_manifest.installed_version_probe(name)[0]]
+    if remaining:
+        _safe_print(
+            _red("   package metadata is inconsistent after reinstall: " + ", ".join(remaining)),
+            file = sys.stderr,
+        )
+        return False
+    return True
+
+
 def _translate_pip_args_for_uv(args: tuple[str, ...]) -> list[str]:
     """Translate pip flags to their uv equivalents."""
     translated: list[str] = []
@@ -4238,6 +4346,8 @@ def install_python_stack() -> int:
     package_name = os.environ.get("STUDIO_PACKAGE_NAME", "unsloth")
     # --local overlays a local repo checkout after updating deps.
     local_repo = os.environ.get("STUDIO_LOCAL_REPO", "")
+    # Clean-machine CI overlays only unsloth, not the full local source pair.
+    ci_source_overlay = os.environ.get("UNSLOTH_CI_SOURCE_OVERLAY", "")
     # +1 for the anyio repair check (step 8b), +1 for the diffusers pin (step 11b, every platform)
     base_total = 12 if IS_WINDOWS else 13
     if IS_MACOS:
@@ -4312,6 +4422,16 @@ def install_python_stack() -> int:
                 [sys.executable, "-m", "pip", "install", "--upgrade", "pip"],
             )
 
+    # A superseded dist-info makes version() and every RECORD consumer choose
+    # an arbitrary package version. Repair it before any fast package operation,
+    # including installer handoffs that set skip_base after their own upgrade.
+    if not _repair_duplicate_core_metadata(
+        (package_name, "unsloth-zoo"),
+        local_repo = local_repo,
+        ci_source_overlay = ci_source_overlay,
+    ):
+        return 1
+
     # macOS arm64: install MLX stack at latest (UV_OVERRIDE relaxes the
     # mlx-vlm / mlx-lm transformers pin -- set at module load).
     if IS_MAC_ARM and not skip_base:
@@ -4367,24 +4487,7 @@ def install_python_stack() -> int:
             req = REQ_ROOT / "no-torch-runtime.txt",
         )
         if local_repo:
-            _step(_LABEL, f"overlaying local repo (editable): {local_repo}")
-            pip_install(
-                "Overlaying local repo (editable)",
-                "--no-cache-dir",
-                "--no-deps",
-                "-e",
-                local_repo,
-                constrain = False,
-            )
-            _step(_LABEL, "overlaying unsloth-zoo from git main")
-            pip_install(
-                "Overlaying unsloth-zoo from git main",
-                "--no-cache-dir",
-                "--no-deps",
-                "--force-reinstall",
-                "unsloth-zoo @ git+https://github.com/unslothai/unsloth-zoo",
-                constrain = False,
-            )
+            _overlay_local_core_packages(local_repo)
     elif local_repo:
         # Local dev install: update the released core packages, then overlay the
         # checkout as an editable install (--no-deps so torch is not re-resolved).
@@ -4399,24 +4502,7 @@ def install_python_stack() -> int:
             "unsloth",
             "unsloth-zoo",
         )
-        _step(_LABEL, f"overlaying local repo (editable): {local_repo}")
-        pip_install(
-            "Overlaying local repo (editable)",
-            "--no-cache-dir",
-            "--no-deps",
-            "-e",
-            local_repo,
-            constrain = False,
-        )
-        _step(_LABEL, "overlaying unsloth-zoo from git main")
-        pip_install(
-            "Overlaying unsloth-zoo from git main",
-            "--no-cache-dir",
-            "--no-deps",
-            "--force-reinstall",
-            "unsloth-zoo @ git+https://github.com/unslothai/unsloth-zoo",
-            constrain = False,
-        )
+        _overlay_local_core_packages(local_repo)
     elif package_name != "unsloth":
         # Custom package name (for testing): install directly.
         _progress("base packages")
