@@ -224,7 +224,7 @@ export async function syncExternalProvidersFromBackend(
         baseUrl: config.base_url ?? "",
         models: resolvedModels,
         availableModels: resolvedAvailableModels,
-
+        studioToolExecution: config.studio_tool_execution === true,
         hasApiKey: config.has_api_key,
         enablePromptCaching: supportsProviderPromptCaching(uiProviderType)
           ? (existing?.enablePromptCaching ?? true)

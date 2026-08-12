@@ -70,6 +70,7 @@ def _provider_response(row: dict) -> ProviderResponse:
         ),
         models = row.get("models") or [],
         available_models = row.get("available_models") or [],
+        studio_tool_execution = bool(row.get("studio_tool_execution", 0)),
         created_at = row["created_at"],
         updated_at = row["updated_at"],
     )
@@ -151,6 +152,7 @@ async def create_provider_config(
             base_url = base_url,
             models = payload.models,
             available_models = payload.available_models,
+            studio_tool_execution = payload.studio_tool_execution,
         )
         try:
             if api_key:
@@ -183,7 +185,14 @@ async def update_provider_config(
             detail = "Cannot replace and clear an API key in the same request",
         )
 
-    metadata_fields = {"display_name", "base_url", "is_enabled", "models", "available_models"}
+    metadata_fields = {
+        "display_name",
+        "base_url",
+        "is_enabled",
+        "models",
+        "available_models",
+        "studio_tool_execution",
+    }
     metadata_requested = bool(payload.model_fields_set & metadata_fields)
 
     replacement_api_key = None
@@ -204,6 +213,7 @@ async def update_provider_config(
                 is_enabled = payload.is_enabled,
                 models = payload.models,
                 available_models = payload.available_models,
+                studio_tool_execution = payload.studio_tool_execution,
             )
         try:
             if replacement_api_key is not None:
@@ -220,6 +230,7 @@ async def update_provider_config(
                         is_enabled = bool(existing["is_enabled"]),
                         models = existing.get("models") or [],
                         available_models = existing.get("available_models") or [],
+                        studio_tool_execution = bool(existing.get("studio_tool_execution", 0)),
                     )
                 except Exception:
                     logger.exception(
