@@ -1214,6 +1214,86 @@ def test_gpu_native_load_takes_arbiter(client, monkeypatch):
     assert acquired == [gpu_arbiter.DIFFUSION]
 
 
+def test_load_forwards_the_gpu_selection(client, monkeypatch):
+    # The bug this fixes: the UI's card pick reached chat and training but never the image load,
+    # so both engines pinned every module to ordinal 0 whatever was selected.
+    backend = diffusion_module.get_diffusion_backend()
+    _force_engine(monkeypatch, backend, engine_name = "diffusers", device = "cuda")
+    import core.inference.diffusion_device as devmod
+
+    monkeypatch.setattr(devmod, "resolve_selected_cuda_ordinal", lambda ids: max(ids))
+    resp = client.post(
+        "/api/inference/images/load",
+        json = {
+            "model_path": "x/z-image",
+            "gguf_filename": "q.gguf",
+            "gpu_ids": [1],
+        },
+    )
+    assert resp.status_code == 200
+    assert backend.last_load_kwargs["gpu_ids"] == [1]
+
+
+def test_load_refuses_a_gpu_index_this_host_does_not_have(client, monkeypatch):
+    # Refused BEFORE the arbiter evicts chat, so a bad pick costs a resident model nothing.
+    backend = diffusion_module.get_diffusion_backend()
+    acquired = _force_engine(monkeypatch, backend, engine_name = "diffusers", device = "cuda")
+    import core.inference.diffusion_device as devmod
+
+    def _refuse(_ids):
+        raise ValueError("Requested GPU [7] but this host has 2 CUDA device(s).")
+
+    monkeypatch.setattr(devmod, "resolve_selected_cuda_ordinal", _refuse)
+    resp = client.post(
+        "/api/inference/images/load",
+        json = {"model_path": "x/z-image", "gguf_filename": "q.gguf", "gpu_ids": [7]},
+    )
+    assert resp.status_code == 400
+    assert "2 CUDA device" in resp.json()["detail"]
+    assert acquired == []
+
+
+def test_load_ignores_a_gpu_selection_off_cuda(client, monkeypatch):
+    # The request contract says physical ids are dropped on XPU / MPS / CPU, so validating them
+    # there turned a documented no-op into a 400.
+    backend = diffusion_module.get_diffusion_backend()
+    _force_engine(monkeypatch, backend, engine_name = "diffusers", device = "mps")
+    import core.inference.diffusion_device as devmod
+
+    def _never(_ids):
+        raise AssertionError("the CUDA resolver must not run off a CUDA target")
+
+    monkeypatch.setattr(devmod, "resolve_selected_cuda_ordinal", _never)
+    resp = client.post(
+        "/api/inference/images/load",
+        json = {"model_path": "x/z-image", "gguf_filename": "q.gguf", "gpu_ids": [1]},
+    )
+    assert resp.status_code == 200
+
+
+def test_native_load_accepts_the_resolved_ordinal(client, monkeypatch):
+    # The route passes gpu_ordinal to whichever engine it activated, so the native backend has to
+    # take it: an unexpected-keyword TypeError here 500s every native GGUF load.
+    import inspect
+
+    from core.inference.sd_cpp_backend import SdCppDiffusionBackend
+
+    assert "gpu_ordinal" in inspect.signature(SdCppDiffusionBackend.begin_load).parameters
+
+    from core.inference.sd_cpp_engine import ENGINE_SD_CPP
+
+    backend = diffusion_module.get_diffusion_backend()
+    _force_engine(monkeypatch, backend, engine_name = ENGINE_SD_CPP, device = "cuda")
+    import core.inference.diffusion_device as devmod
+
+    monkeypatch.setattr(devmod, "resolve_selected_cuda_ordinal", lambda ids: max(ids))
+    resp = client.post(
+        "/api/inference/images/load",
+        json = {"model_path": "x/z-image", "gguf_filename": "q.gguf", "gpu_ids": [1]},
+    )
+    assert resp.status_code == 200
+
+
 def test_images_info_lists_every_family(client):
     # The pure info endpoint is hardware-independent: one entry per auto-policy family with the quant estimates the UI shows.
     from core.inference.diffusion_auto_policy import _FAMILY_BF16_GB

@@ -47,6 +47,12 @@ logger = get_logger(__name__)
 router = APIRouter()
 
 
+def _selected_gpu_ordinal(gpu_ids):
+    """The images route's resolver, shared so both media routes apply one rule."""
+    from routes.inference import _selected_gpu_ordinal as _resolve
+    return _resolve(gpu_ids)
+
+
 def _training_is_active() -> bool:
     """The non-raising half of the load guard, for callers that must not take the GPU."""
     from routes.inference import _training_is_active as _images_training_is_active
@@ -102,6 +108,9 @@ async def video_download_plan(
 
     backend = get_video_backend()
     try:
+        # ONE ranking for the whole request, as the images plan does: a second call after the
+        # preflight can pick a different card than the precision was validated on.
+        gpu_ordinal = await _selected_gpu_ordinal(request.gpu_ids)
         kind = resolve_video_model_kind(request.gguf_filename, request.model_kind)
         if kind == "pipeline" and not request.gguf_filename:
             sole = await asyncio.to_thread(resolve_local_single_file, request.model_path)
@@ -140,10 +149,13 @@ async def video_download_plan(
                 transformer_quant = request.transformer_quant,
                 text_encoder_quant = request.text_encoder_quant,
                 memory_mode = request.memory_mode,
+                # Judged on the card this pick would load on, as the loader does.
+                gpu_ordinal = gpu_ordinal,
             )
         plan = await asyncio.to_thread(
             backend.download_plan,
             request.model_path,
+            gpu_ordinal = gpu_ordinal,
             gguf_filename = request.gguf_filename,
             base_repo = request.base_repo,
             family_override = request.family_override,
@@ -174,7 +186,10 @@ async def load_video_model(
     request: VideoLoadRequest, current_subject: str = Depends(get_current_subject)
 ):
     from core.inference.diffusion import resolve_local_single_file
-    from core.inference.diffusion_device import resolve_diffusion_device_target
+    from core.inference.diffusion_device import (
+        resolve_diffusion_device_target,
+        resolve_selected_cuda_ordinal,
+    )
     from core.inference.gpu_arbiter import VIDEO, acquire_for, release
     from core.inference.video import (
         assert_video_precision_available,
@@ -215,6 +230,10 @@ async def load_video_model(
         # arbiter lock BEFORE the register callback -- so a refusal raised there arrives having
         # already taken the GPU away from the model it was meant to preserve. `auto` is never
         # refused, so a caller that left the precision to the backend cannot reach this.
+        # Ahead of the precision gate, which has to judge the card this pick would load on.
+        # Refused here too, before anything is evicted or staged; begin_load re-checks, but only
+        # after the arbiter has taken the GPU.
+        gpu_ordinal = await _selected_gpu_ordinal(request.gpu_ids)
         await asyncio.to_thread(
             assert_video_precision_available,
             fam,
@@ -224,6 +243,7 @@ async def load_video_model(
             # The memory request settles the offload policy for balanced/low_vram before
             # anything is measured, and an offloaded DiT or encoder skips the torchao build.
             memory_mode = request.memory_mode,
+            gpu_ordinal = gpu_ordinal,
         )
         # Take the GPU from chat only for a non-CPU load. Release stale VIDEO ownership on a CPU load (owner-guarded no-op).
         device = await asyncio.to_thread(lambda: resolve_diffusion_device_target().device)
@@ -245,6 +265,10 @@ async def load_video_model(
                 text_encoder_quant = request.text_encoder_quant,
                 model_kind = kind,
                 h3_task = request.h3_task,
+                gpu_ids = request.gpu_ids,
+                # The winner this route already ranked and preflighted, so the load cannot pick a
+                # different card from free VRAM that has moved since.
+                gpu_ordinal = gpu_ordinal,
             )
 
         if device != "cpu":
