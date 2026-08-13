@@ -957,6 +957,16 @@ export const es = {
       importedOneChat: "Se importó 1 conversación a Recientes.",
       importedChatCount: "Se importaron {count} conversaciones a Recientes.",
       importFailed: "La importación falló.",
+      importFromCursor: "Importar desde Cursor",
+      importFromCursorDescription:
+        "Copia tus conversaciones de Cursor a Studio, agrupadas por proyecto.",
+      importingAction: "Importando...",
+      importCursorNoChats: "No se encontraron conversaciones de Cursor.",
+      importedCursorOneChat: "Se importó 1 conversación desde Cursor.",
+      importedCursorChatCount:
+        "Se importaron {count} conversaciones desde Cursor.",
+      cursorUpToDate:
+        "Las conversaciones de Cursor ya están actualizadas.",
       clearHistory: "Borrar historial de chat",
       clearHistoryDescription: "Elimina el historial de chat de este dispositivo.",
       clearAction: "Borrar",

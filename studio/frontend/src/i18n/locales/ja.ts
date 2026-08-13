@@ -918,6 +918,15 @@ export const ja = {
       importedOneChat: "1 件の会話を履歴にインポートしました。",
       importedChatCount: "{count} 件の会話を履歴にインポートしました。",
       importFailed: "インポートに失敗しました。",
+      importFromCursor: "Cursor からインポート",
+      importFromCursorDescription:
+        "Cursor の会話をプロジェクトごとにまとめて Studio にコピーします。",
+      importingAction: "インポート中...",
+      importCursorNoChats: "Cursor の会話が見つかりませんでした。",
+      importedCursorOneChat: "Cursor から 1 件の会話をインポートしました。",
+      importedCursorChatCount:
+        "Cursor から {count} 件の会話をインポートしました。",
+      cursorUpToDate: "Cursor の会話はすでに最新です。",
       clearHistory: "チャット履歴を消去",
       clearHistoryDescription: "このデバイスからチャット履歴を削除します。",
       clearAction: "消去",
