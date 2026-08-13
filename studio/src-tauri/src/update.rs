@@ -97,6 +97,23 @@ fn spawn_update(
     let mut cmd = build_update_command(bin)?;
     cmd.stdout(Stdio::piped()).stderr(Stdio::piped());
 
+    // A login-started desktop inherits C:\Windows\system32, which the CLI refuses
+    // to run from, and the Windows branch above reaches the same guard through
+    // the managed interpreter. Pin the directory for both.
+    crate::process::apply_managed_cli_context(&mut cmd).map_err(|error| {
+        format!(
+            "Failed to pick a working directory for the update: {}",
+            error
+        )
+    })?;
+
+    // After the context, not before: pinning an inherited relative PYTHONPATH
+    // would otherwise put back what the Windows branch above dropped, and the
+    // update's PowerShell and setup descendants start further Python processes
+    // that do not clear it. -I only covers the first interpreter.
+    #[cfg(windows)]
+    cmd.env_remove("PYTHONPATH");
+
     #[cfg(target_os = "linux")]
     crate::process::scrub_appimage_python_env(&mut cmd);
 
