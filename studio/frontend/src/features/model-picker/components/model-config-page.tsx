@@ -23,6 +23,14 @@ import {
 } from "@/features/chat";
 import { prepareHfTokenForUse } from "@/features/hf-auth";
 import {
+  type VramBudgetSettings,
+  flushVramBudgetSave,
+  loadVramBudgetSettings,
+  settleVramBudgetSave,
+  stageVramBudgetSave,
+  subscribeVramBudgetSettings,
+} from "@/features/settings/api/vram-budget";
+import {
   type GpuIndexKind,
   type SystemGpuDevice,
   cachedPinnableGpuContext,
@@ -77,6 +85,9 @@ import {
   saveAdvancedSettingsOpen,
   savePerModelConfig,
   subscribeAdvancedSettingsOpen,
+  VRAM_BUDGET_PERCENT_STEP,
+  vramFractionToPercent,
+  vramPercentToFraction,
 } from "../model-config/per-model-config";
 import { ChatTemplateEditorDialog } from "./chat-template-editor-dialog";
 import type { ModelPickTarget } from "./model-selector/types";
@@ -290,6 +301,7 @@ function AdvancedGpuSlider({
   displayValue,
   info,
   inputRef,
+  step = 1,
 }: {
   label: string;
   value: number;
@@ -299,6 +311,7 @@ function AdvancedGpuSlider({
   displayValue?: string;
   info?: ReactNode;
   inputRef?: Ref<NumericValueInputHandle>;
+  step?: number;
 }) {
   return (
     <div className="space-y-3">
@@ -312,7 +325,7 @@ function AdvancedGpuSlider({
           value={value}
           min={min}
           max={max}
-          step={1}
+          step={step}
           onChange={onChange}
           displayValue={displayValue}
           ariaLabel={label}
@@ -323,12 +336,151 @@ function AdvancedGpuSlider({
       <Slider
         min={min}
         max={max}
-        step={1}
+        step={step}
         value={[value]}
         onValueChange={([next]) => onChange(next)}
         className="panel-slider"
         aria-label={label}
       />
+    </div>
+  );
+}
+
+// How much of each card a load may claim. SERVER-WIDE, not a per-model override:
+// it replaces two constants the fit reads, so there is nothing per-model to attach
+// it to, and the label says so. Driven in whole percent so a dragged value
+// round-trips exactly; the fraction is rebuilt at the API boundary.
+function VramBudgetRow() {
+  // The caller already gates on a discrete GPU and non-Manual mode. macOS is gated
+  // here too: it reports no discrete GPUs, so the Metal path sizes itself from
+  // _APPLE_UNIFIED_MEMORY_FRACTION and fits with budget_frac = 1.0. Showing the
+  // slider would promise "applies on the next load" for a setting it ignores.
+  const isMac = usePlatformStore((s) => s.deviceType === "mac");
+  const [settings, setSettings] = useState<VramBudgetSettings | null>(null);
+  const [percent, setPercent] = useState<number | null>(null);
+  const saveTimer = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const adviceId = useId();
+
+  // Adopt what the last save or read published: the row's own GET races the PUT a
+  // previous unmount fired, so reopening Advanced straight after a drag could show
+  // a value the server no longer holds. A queued edit outranks the publish, or a
+  // save landing mid-drag would pull the slider out from under the pointer.
+  useEffect(() => {
+    if (isMac) {
+      return;
+    }
+    return subscribeVramBudgetSettings((next) => {
+      if (saveTimer.current) {
+        return;
+      }
+      setSettings(next);
+      setPercent(vramFractionToPercent(next.fraction));
+    });
+  }, [isMac]);
+
+  useEffect(() => {
+    let cancelled = false;
+    if (isMac) {
+      // Nothing to show, so do not even ask; the row is hidden below.
+      return;
+    }
+    loadVramBudgetSettings().then((loaded) => {
+      if (cancelled || !loaded) {
+        return;
+      }
+      setSettings(loaded);
+      setPercent(vramFractionToPercent(loaded.fraction));
+    });
+    return () => {
+      cancelled = true;
+    };
+    // deviceType settles once /api/health answers, so re-run if the seed guess flips.
+  }, [isMac]);
+
+  // Flush, don't drop: the timer is cleared so nothing fires against a torn-down
+  // view, but the fraction is still sent. It is held nowhere else, so a drag
+  // followed within the debounce by Run, the Advanced toggle or closing the panel
+  // would be lost. The view is gone, so the response only reaches subscribers.
+  useEffect(
+    () => () => {
+      if (saveTimer.current) {
+        clearTimeout(saveTimer.current);
+        saveTimer.current = null;
+      }
+      flushVramBudgetSave()?.catch((error: unknown) => {
+        toast.error(
+          error instanceof Error ? error.message : "Failed to save VRAM budget",
+        );
+      });
+    },
+    [],
+  );
+
+  // A null response means an older backend; hide rather than render a dead control.
+  if (isMac || !settings || percent === null) {
+    return null;
+  }
+
+  const defaultPercent = vramFractionToPercent(settings.defaultFraction);
+  const commit = (next: number) => {
+    setPercent(next);
+    // Debounced: the slider fires per pointer move, so a drag would be dozens of
+    // writes, each invalidating the read cache.
+    if (saveTimer.current) {
+      clearTimeout(saveTimer.current);
+    }
+    stageVramBudgetSave(vramPercentToFraction(next));
+    saveTimer.current = setTimeout(() => {
+      saveTimer.current = null;
+      flushVramBudgetSave()
+        ?.then(setSettings)
+        .catch((error: unknown) => {
+          toast.error(
+            error instanceof Error ? error.message : "Failed to save VRAM budget",
+          );
+        });
+    }, 400);
+  };
+
+  return (
+    <div className="space-y-2">
+      <AdvancedGpuSlider
+        label="VRAM Budget"
+        value={percent}
+        min={vramFractionToPercent(settings.minFraction)}
+        max={vramFractionToPercent(settings.maxFraction)}
+        step={VRAM_BUDGET_PERCENT_STEP}
+        displayValue={`${percent}%`}
+        onChange={commit}
+        info={
+          <div className="flex flex-col gap-1.5">
+            <div>
+              Share of each GPU Unsloth will claim when it sizes the model and
+              context. The rest is left for memory fragmentation, the per-device
+              CUDA context on a multi-GPU split, and MoE routing.
+            </div>
+            <div>
+              Applies to every model, not just this one, and takes effect on the
+              next load. Default {defaultPercent}%. At 100% a load still leaves
+              512 MiB per card, the same margin llama.cpp keeps for its own
+              fitter.
+            </div>
+          </div>
+        }
+      />
+      {percent !== defaultPercent && (
+        <p id={adviceId} className="text-ui-11 text-amber-500">
+          {percent > defaultPercent
+            ? "Above the default fits more context but leaves less slack, so a load can run out of memory. llama.cpp treats that as a hard failure rather than falling back."
+            : "Below the default is safer on a shared GPU, but a tight fit may push layers onto the CPU and generate slowly."}
+        </p>
+      )}
+      {settings.reloadRequired && (
+        <p className="text-ui-11 text-muted-foreground">
+          The loaded model was sized with a different budget. Reload it to apply
+          this one.
+        </p>
+      )}
     </div>
   );
 }
@@ -435,6 +587,10 @@ function GpuMemorySettings({
           </SelectContent>
         </Select>
       </div>
+      {/* Manual mode opts out of the auto-fit the budget drives (both branches
+          plan with an empty device list), and a CPU-only host has no GPU to act
+          on, so promising "applies on the next load" would be false. */}
+      {!isDiffusion && !isManual && gpuDevices.length > 0 && <VramBudgetRow />}
       {!isDiffusion && isManual && (
         <>
           <AdvancedGpuSlider
@@ -1381,6 +1537,25 @@ export function ModelConfigPage({
     const effectiveLoadConfig = target.isGguf
       ? effectiveRuntimeConfig
       : { ...effectiveRuntimeConfig, maxSeqLength: effectiveMaxSeqLengthValue };
+    // Same reason as the numeric commits above: the budget row flushes on unmount,
+    // which for this click lands after onRun has staged the load, so that load (the
+    // very one the control promises) would use the old fraction. A failed save must
+    // not swallow the load, hence finally; nothing staged stays synchronous.
+    const stagedBudget = settleVramBudgetSave();
+    if (stagedBudget) {
+      // Caught, not voided: finally alone re-rejects into an unhandled rejection,
+      // and the load would proceed on the old fraction with nothing said.
+      void stagedBudget
+        .catch((error: unknown) => {
+          toast.error(
+            error instanceof Error ? error.message : "Failed to save VRAM budget",
+          );
+        })
+        .finally(() => {
+          onRun(effectiveLoadConfig, classifiedIsDiffusion);
+        });
+      return;
+    }
     onRun(effectiveLoadConfig, classifiedIsDiffusion);
   };
 
