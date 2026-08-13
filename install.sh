@@ -3464,12 +3464,14 @@ _torch_index_url_leaf() {
 }
 
 # True (exit 0) when a lowercased leaf is an EXACT pip ROCm family: rocm<digits>[.<digits>]
-# or a gfx ARCHITECTURE leaf (gfx followed by a digit: gfx90a, gfx1151, gfx120x-all). A leaf
-# that merely starts with rocm/gfx (rocm7.2-private, gfx-private) is a custom verbatim pin.
+# or one of the supported gfx index families. Suffixed leaves such as rocm7.2-private and
+# gfx1151-private are custom verbatim pins.
 # Matches the py / ps1 sides.
 _is_pip_rocm_family_leaf() {
     case "$1" in
-        gfx[0-9]*) return 0 ;;
+        gfx120x-all|gfx1151|gfx1150|gfx1152|gfx110x-all|gfx103x-all|gfx90a|gfx908)
+            return 0
+            ;;
         rocm[0-9]*)
             # Exact rocm<digits>[.<digits>]: both major and minor must be non-empty all-digits
             # (rocm7., rocm7.2.1, rocm7.2-private are all custom pins, not a family).
@@ -4343,6 +4345,56 @@ fi
 _TAURI_GPU_BRANCH=$(_tauri_gpu_branch "$_TAURI_TORCH_INDEX_FAMILY" "$_amd_gpu_radeon")
 tauri_diag_marker "$_TAURI_GPU_BRANCH" "$_TAURI_TORCH_INDEX_FAMILY"
 
+# Emit one gfx|marketing-name record per GPU, including an empty name, so device ordinals stay
+# aligned. Keep a |name fallback for APUs without a gfx token. Keep in sync with studio/setup.sh.
+_rocminfo_gpu_records() {
+    awk -F': ' '
+        /^[[:space:]]*Name:/ {
+            if (is_gpu && !emitted) { print gfx "|"; printed = 1 }
+            name = $2; gsub(/^[[:space:]]+|[[:space:]]+$/, "", name)
+            is_gpu = (name ~ /^gfx[1-9][0-9a-z][0-9a-z][0-9a-z]?$/)
+            gfx = is_gpu ? name : ""
+            emitted = 0
+        }
+        /^[[:space:]]*Marketing Name:/ {
+            mkt = $2; gsub(/^[[:space:]]+|[[:space:]]+$/, "", mkt)
+            if (is_gpu) { print gfx "|" mkt; printed = 1; emitted = 1; next }
+            if (mkt != "" && first == "") first = mkt
+        }
+        END {
+            if (is_gpu && !emitted) { print gfx "|"; printed = 1 }
+            if (!printed && first != "") print "|" first
+        }
+    '
+}
+
+# Emit one |marketing-name record per amd-smi GPU block, including an empty
+# name. The gfx probe is collected separately on older amd-smi releases, so the
+# leading delimiter keeps blank names selectable without compressing ordinals.
+# Keep in sync with studio/setup.sh.
+_amd_smi_marketing_records() {
+    awk '
+        /^[[:space:]]*GPU[[:space:]]*[:[]/ {
+            if (seen_gpu) print "|" mkt
+            seen_gpu = 1
+            mkt = ""
+            next
+        }
+        tolower($0) ~ /market.?name[[:space:]]*:/ {
+            value = $0
+            sub(/^[^:]*:[[:space:]]*/, "", value)
+            gsub(/^[[:space:]]+|[[:space:]]+$/, "", value)
+            if (seen_gpu) mkt = value
+            else print "|" value
+        }
+        END { if (seen_gpu) print "|" mkt }
+    '
+}
+
+_select_visible_gpu_line() {
+    awk -v idx="$1" 'NF { a[n++]=$0 } END { if(idx>=n) idx=0; if(n>0) print a[idx] }'
+}
+
 # ── GPU detection summary (mirrors install.ps1 step "gpu" block) ──
 if _has_usable_nvidia_gpu; then
     step "gpu" "NVIDIA GPU detected"
@@ -4350,29 +4402,62 @@ elif case "$TORCH_INDEX_URL" in */rocm*|*/gfx*) true ;; *) false ;; esac; then
     # Probe gfx arch for the display label, honouring HIP_VISIBLE_DEVICES
     _ensure_rocm_probe_env
     _gpu_disp_gfx_all=""
-    _gpu_disp_mkt=""
+    _gpu_disp_mkt_records=""
+    _gpu_disp_records=""
+    _gpu_probe_kind=""
     if command -v rocminfo >/dev/null 2>&1; then
-        _gpu_disp_gfx_all=$(rocminfo 2>/dev/null | grep -oE 'gfx[1-9][0-9a-z]{2,3}' || true)
-        _gpu_disp_mkt=$(rocminfo 2>/dev/null | awk -F': ' \
-            '/Marketing Name:/{gsub(/^[[:space:]]+|[[:space:]]+$/,"", $2); if($2){print $2; exit}}' || true)
+        _gpu_disp_records=$(rocminfo 2>/dev/null | _rocminfo_gpu_records || true)
+        if [ -n "$_gpu_disp_records" ]; then
+            _gpu_probe_kind=rocminfo
+            _gpu_disp_gfx_all=$(printf '%s\n' "$_gpu_disp_records" | awk -F'|' '$1 != "" { print $1 }')
+        fi
     fi
     if [ -z "$_gpu_disp_gfx_all" ] && command -v amd-smi >/dev/null 2>&1; then
-        _gpu_disp_gfx_all=$(amd-smi list 2>/dev/null | grep -oE 'gfx[1-9][0-9a-z]{2,3}' || true)
-        [ -z "$_gpu_disp_gfx_all" ] && \
-            _gpu_disp_gfx_all=$(amd-smi static --asic 2>/dev/null | grep -oE 'gfx[1-9][0-9a-z]{2,3}' || true)
+        _gpu_amd_gfx_all=$(amd-smi list 2>/dev/null | grep -oE 'gfx[1-9][0-9a-z]{2,3}' || true)
+        [ -z "$_gpu_amd_gfx_all" ] && \
+            _gpu_amd_gfx_all=$(amd-smi static --asic 2>/dev/null | grep -oE 'gfx[1-9][0-9a-z]{2,3}' || true)
+        if [ -n "$_gpu_amd_gfx_all" ]; then
+            _gpu_probe_kind=amd-smi
+            _gpu_disp_records=""
+            _gpu_disp_gfx_all="$_gpu_amd_gfx_all"
+        fi
     fi
-    if [ -z "$_gpu_disp_mkt" ] && command -v amd-smi >/dev/null 2>&1; then
-        _gpu_disp_mkt=$(amd-smi static --asic 2>/dev/null | awk -F'[:|]' \
-            '/[Mm]arket.?[Nn]ame/{gsub(/^[[:space:]]+|[[:space:]]+$/,"", $2); if($2){print $2; exit}}' || true)
+    if [ -z "$_gpu_disp_records" ] && command -v amd-smi >/dev/null 2>&1; then
+        _gpu_disp_mkt_records=$(amd-smi static --asic 2>/dev/null | _amd_smi_marketing_records || true)
     fi
-    _gpu_vis="${HIP_VISIBLE_DEVICES:-${ROCR_VISIBLE_DEVICES:-}}"
+    _gpu_vis=""
+    _gpu_vis_name=""
+    if [ "${HIP_VISIBLE_DEVICES+x}" = x ]; then
+        _gpu_vis="$HIP_VISIBLE_DEVICES"
+        _gpu_vis_name=HIP_VISIBLE_DEVICES
+    elif [ "${ROCR_VISIBLE_DEVICES+x}" = x ]; then
+        _gpu_vis="$ROCR_VISIBLE_DEVICES"
+        _gpu_vis_name=ROCR_VISIBLE_DEVICES
+    elif [ "${CUDA_VISIBLE_DEVICES+x}" = x ]; then
+        _gpu_vis="$CUDA_VISIBLE_DEVICES"
+        _gpu_vis_name=CUDA_VISIBLE_DEVICES
+    fi
     _gpu_vis_idx=0
     if [ -n "$_gpu_vis" ] && [ "$_gpu_vis" != "-1" ]; then
         _gpu_first="${_gpu_vis%%,*}"
         case "$_gpu_first" in ''|*[!0-9]*) ;; *) _gpu_vis_idx=$_gpu_first ;; esac
     fi
-    _gpu_disp_gfx=$(printf '%s\n' "$_gpu_disp_gfx_all" | awk -v idx="$_gpu_vis_idx" \
-        'NF && !seen[$0]++ { a[n++]=$0 } END { if(idx>=n) idx=0; if(n>0) print a[idx] }')
+    if [ "$_gpu_probe_kind" = rocminfo ] && [ "$_gpu_vis_name" = ROCR_VISIBLE_DEVICES ]; then
+        _gpu_vis_idx=0
+    fi
+    if [ -n "$_gpu_disp_records" ]; then
+        _gpu_disp_record=$(printf '%s\n' "$_gpu_disp_records" | _select_visible_gpu_line "$_gpu_vis_idx")
+        _gpu_disp_gfx=${_gpu_disp_record%%|*}
+        _gpu_disp_mkt=${_gpu_disp_record#*|}
+    else
+        _gpu_disp_gfx=$(printf '%s\n' "$_gpu_disp_gfx_all" | _select_visible_gpu_line "$_gpu_vis_idx")
+        if [ -n "$_gpu_disp_mkt_records" ]; then
+            _gpu_disp_mkt_record=$(printf '%s\n' "$_gpu_disp_mkt_records" | _select_visible_gpu_line "$_gpu_vis_idx")
+            _gpu_disp_mkt=${_gpu_disp_mkt_record#*|}
+        else
+            _gpu_disp_mkt=""
+        fi
+    fi
     # UNSLOTH_ROCM_GFX_ARCH env override (mirrors install.ps1)
     if [ -n "${UNSLOTH_ROCM_GFX_ARCH:-}" ]; then
         _gpu_disp_gfx="${UNSLOTH_ROCM_GFX_ARCH}"

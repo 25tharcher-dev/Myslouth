@@ -24,6 +24,7 @@ import sysconfig
 import tempfile
 import textwrap
 import urllib.request
+from dataclasses import dataclass
 from pathlib import Path
 
 _BACKEND_DIR = Path(__file__).resolve().parent / "backend"
@@ -114,7 +115,7 @@ def _gfx906_needs_legacy_index(ver: tuple[int, int]) -> bool:
     return key is not None and key > (6, 3)
 
 
-def _runtime_target_is_gfx906() -> bool:
+def _runtime_target_is_gfx906(gfx_codes: "list[str] | None" = None) -> bool:
     """True when the runtime GPU target is gfx906 (MI50 / Radeon VII).
 
     An explicit UNSLOTH_ROCM_GFX_ARCH wins (mirrors _infer_linux_amd_gfx_arch /
@@ -129,13 +130,29 @@ def _runtime_target_is_gfx906() -> bool:
     override = (os.environ.get("UNSLOTH_ROCM_GFX_ARCH") or "").strip().lower().split(":")[0]
     if override:
         return override == "gfx906"
-    return set(_detect_amd_gfx_codes()) == {"gfx906"}
+    return set(_detect_amd_gfx_codes() if gfx_codes is None else gfx_codes) == {"gfx906"}
 
 
 # AMD per-arch leaves needing the torch 2.11 floor (the _grouped_mm <2.11 bug).
 # Mirrors *FloorMap in install.ps1 / setup.ps1; other arches ship <2.11 and stay bare.
 _ROCM_GFX_TORCH211_LEAVES: frozenset[str] = frozenset(
     {"gfx120x-all", "gfx1151", "gfx1150", "gfx1152"}
+)
+
+# Exact repo.amd.com per-architecture index leaves. A suffixed leaf is a custom
+# index and must stay on the verbatim path rather than inherit official package
+# constraints or reconciliation behavior.
+_ROCM_GFX_FAMILY_LEAVES: frozenset[str] = frozenset(
+    {
+        "gfx120x-all",
+        "gfx1151",
+        "gfx1150",
+        "gfx1152",
+        "gfx110x-all",
+        "gfx103x-all",
+        "gfx90a",
+        "gfx908",
+    }
 )
 
 # pytorch.org rocmX.Y indexes KNOWN to ship torch 2.11 (rocm7.2 only today); don't
@@ -2004,13 +2021,11 @@ def _explicit_torch_index_url() -> "str | None":
 
 def _is_pip_rocm_family_leaf(leaf: str) -> bool:
     """True when a lowercased leaf names a pip --index-url ROCm family: an EXACT
-    rocm<digits>[.<digits>] leaf or a gfx leaf. A suffixed leaf (rocm-rel-7.2.1,
-    rocm7.2-private) starts with "rocm" but is a custom pin the verbatim path owns, so
-    match EXACTLY. Mirrors install.sh / setup.ps1.
+    rocm<digits>[.<digits>] leaf or a supported gfx leaf. Suffixed leaves such as
+    rocm7.2-private and gfx1151-private are custom pins the verbatim path owns.
+    Mirrors install.sh / setup.ps1.
     """
-    # gfx must be followed by a digit (gfx90a, gfx1151, gfx120X-all): a gfx-prefixed
-    # custom leaf (gfx-private) is a verbatim pin, like rocm7.2-private.
-    return bool(re.fullmatch(r"rocm\d+(?:\.\d+)?", leaf)) or bool(re.match(r"gfx\d", leaf))
+    return bool(re.fullmatch(r"rocm\d+(?:\.\d+)?", leaf)) or leaf in _ROCM_GFX_FAMILY_LEAVES
 
 
 def _explicit_rocm_torch_index_url() -> "str | None":
@@ -2043,19 +2058,20 @@ def _rocm_pin_family_mismatch(pin_url: str, installed_ver: str) -> bool:
     _inst_is_perarch = re.search(r"\+rocm\d+\.\d+\.\d+", installed_ver) is not None
     # A ROCm build MUST carry a +rocm tag; an untagged wheel never satisfies a ROCm pin.
     _inst_has_rocm = re.search(r"\+rocm", installed_ver) is not None
-    # Installed torch RELEASE (before "+") is 2.11+.
+    # Installed torch RELEASE (before "+").
     _inst_rel = re.match(r"^(\d+)\.(\d+)", installed_ver)
-    _inst_is_211 = (
-        (int(_inst_rel.group(1)), int(_inst_rel.group(2))) >= (2, 11) if _inst_rel else False
-    )
+    _inst_rel_key = (int(_inst_rel.group(1)), int(_inst_rel.group(2))) if _inst_rel else None
+    _inst_is_211 = _inst_rel_key == (2, 11)
+    _inst_is_211_or_newer = _inst_rel_key is not None and _inst_rel_key >= (2, 11)
 
     if leaf.startswith("gfx"):
         # 2.11-allowlist arches expect the AMD per-arch wheel (three-part +rocmA.B.C,
-        # torch 2.11+); a generic or pre-2.11 build is a mismatch.
+        # torch 2.11.x); a generic build or a release outside the supported line
+        # is a mismatch.
         if leaf in _ROCM_GFX_TORCH211_LEAVES:
             return not (_inst_is_211 and _inst_is_perarch)
         # Non-2.11 gfx leaf (<2.11 specs): mismatch on an untagged wheel or torch 2.11+.
-        return (not _inst_has_rocm) or _inst_is_211
+        return (not _inst_has_rocm) or _inst_is_211_or_newer
 
     # Major-only rocm pin (rocm7): compare majors only -- a +rocm6.4 wheel under a rocm7
     # pin is a mismatch, any +rocm7.x wheel satisfies it (there is no pinned minor to
@@ -2084,7 +2100,27 @@ def _rocm_pin_family_mismatch(pin_url: str, installed_ver: str) -> bool:
     # wheel never satisfies a rocmX.Y pin -> mismatch.
     if not _inst_has_rocm:
         return True
-    return _pin_is_211 != _inst_is_211
+    if _pin_is_211:
+        return not _inst_is_211
+    return _inst_is_211_or_newer
+
+
+def _rocm_index_needs_reinstall(index_url: str, installed_ver: str) -> bool:
+    """Whether installed torch satisfies a selected ROCm or gfx index.
+
+    Version tags distinguish generic ROCm releases from AMD per-arch wheels, but
+    sibling gfx indexes can share the same tag. When the installed AMD runtime
+    records its arch family, require it to match the selected gfx leaf exactly.
+    An unknown installed family stays conservative so a healthy legacy wheel does
+    not enter a reinstall loop.
+    """
+    if _rocm_pin_family_mismatch(index_url, installed_ver):
+        return True
+    desired_family = _torch_index_leaf(index_url)
+    if not desired_family.startswith("gfx"):
+        return False
+    installed_family = _installed_rocm_wheel_family()
+    return installed_family is not None and installed_family != desired_family
 
 
 # Intel XPU wheels. Own range, not the CUDA spec above: the xpu index serves past our tested
@@ -2748,6 +2784,239 @@ def _ensure_cpu_torch() -> None:
     )
 
 
+def _selected_linux_strix_gfx(
+    inferred_linux_gfx: "str | None",
+    *,
+    gfx_devices: "list[str] | None" = None,
+    probe_kind: "str | None" = None,
+) -> "tuple[str | None, str | None, str | None, set[str]]":
+    """The visible Strix target and its probe context, without changing the install.
+
+    setup.sh can pass the rocminfo/amd-smi result it already collected, while the full
+    dependency pass lets this helper probe for itself. Keeping the ordinal and HSA-spoof
+    rules here makes the fast-path decision and the repair select the same GPU.
+    """
+    if gfx_devices is None:
+        gfx_devices = _detect_amd_gfx_codes(dedup = False)
+        probe_kind = _LAST_AMD_GFX_PROBE
+    else:
+        gfx_devices = list(gfx_devices)
+
+    physical_gfx = _hsa_spoofed_physical_gfx(inferred_linux_gfx, gfx_devices)
+    if physical_gfx is not None:
+        gfx_devices = [physical_gfx]
+
+    strix_gfx = {"gfx1151", "gfx1150", "gfx1152"}
+    detected_strix = strix_gfx.intersection(gfx_devices)
+    if not detected_strix:
+        return None, None, physical_gfx, detected_strix
+
+    # rocminfo has already applied ROCR_VISIBLE_DEVICES and renumbered its result.
+    # amd-smi is unfiltered, while HIP/CUDA masks are applied by the HIP runtime.
+    rocr_applied = probe_kind == "rocminfo" and _first_set_visible_mask() == "ROCR_VISIBLE_DEVICES"
+    runtime_gfx = (
+        gfx_devices[0 if rocr_applied else _pick_visible_index(len(gfx_devices))]
+        if gfx_devices
+        else None
+    )
+    return (
+        runtime_gfx if runtime_gfx in strix_gfx else None,
+        runtime_gfx,
+        physical_gfx,
+        detected_strix,
+    )
+
+
+@dataclass(frozen = True)
+class _LinuxRocmTorchPlan:
+    """Authoritative Linux ROCm actions shared by fast-path checks and repair."""
+
+    index_url: str
+    packages: tuple[str, str, str]
+    label: str
+    reason: str
+    install_torch: bool = True
+    clear_hsa_spoof_gfx: "str | None" = None
+
+
+def _probe_rocm_torch() -> tuple[bool, str]:
+    """Return whether torch imports as ROCm and its version, with a hard Python timeout."""
+    try:
+        probe = subprocess.run(
+            [
+                sys.executable,
+                "-c",
+                (
+                    "import torch; "
+                    "hip=getattr(torch.version,'hip','') or ''; "
+                    "ver=getattr(torch,'__version__','').lower(); "
+                    "marker=hip if hip else ('rocm' if 'rocm' in ver else ''); "
+                    "print(marker + '|' + ver)"
+                ),
+            ],
+            stdout = subprocess.PIPE,
+            stderr = subprocess.DEVNULL,
+            timeout = 90,
+        )
+    except (OSError, subprocess.TimeoutExpired):
+        return False, ""
+    lines = (
+        [
+            line.strip()
+            for line in probe.stdout.decode(errors = "replace").splitlines()
+            if line.strip()
+        ]
+        if probe.returncode == 0
+        else []
+    )
+    marker, separator, version = lines[-1].partition("|") if lines else ("", "", "")
+    return bool(separator and marker), version
+
+
+def _rocm_packages_for_index(index_url: str) -> tuple[str, str, str]:
+    leaf = _torch_index_leaf(index_url)
+    if leaf in _ROCM_GFX_TORCH211_LEAVES:
+        return _ROCM_TORCH_PKG_SPECS["rocm7.2"]
+    return _ROCM_TORCH_PKG_SPECS.get(leaf, _ROCM_TORCH_PKG_SPECS["_default"])
+
+
+def _linux_rocm_torch_plan() -> "tuple[_LinuxRocmTorchPlan | None, bool, bool]":
+    """Resolve the Linux ROCm action once.
+
+    The returned tuple is ``(plan, torch_ready, runtime_is_gfx906)``. A caller may
+    inspect ``plan`` for the setup fast path or execute it during dependency repair.
+    """
+    if (
+        NO_TORCH
+        or not IS_LINUX
+        or platform.machine().lower() not in {"x86_64", "amd64"}
+        or _TORCH_BACKEND in {"cuda", "cpu", "xpu"}
+        or _explicit_unknown_family_torch_index_url() is not None
+    ):
+        return None, False, False
+
+    pin = _explicit_rocm_torch_index_url()
+    inferred_gfx = _infer_linux_amd_gfx_arch() if pin is None else None
+    amd_visible = False
+    if pin is None:
+        if _has_usable_nvidia_gpu():
+            return None, False, False
+        amd_visible = _has_rocm_gpu()
+        if not amd_visible and not inferred_gfx:
+            return None, False, False
+
+    rocm_version = _detect_rocm_version()
+    if rocm_version is None:
+        if pin is None and not inferred_gfx:
+            _safe_print("   ROCm detected but version unreadable -- skipping torch reinstall")
+            return None, False, False
+        rocm_version = (0, 0)
+
+    has_rocm_torch, installed_version = _probe_rocm_torch()
+    gfx_devices = _detect_amd_gfx_codes(dedup = False)
+    gfx_probe = _LAST_AMD_GFX_PROBE
+    gfx_override = (os.environ.get("UNSLOTH_ROCM_GFX_ARCH") or "").strip().lower()
+    gfx906_override = gfx_override.split(":")[0] == "gfx906"
+    runtime_is_gfx906 = gfx906_override or _runtime_target_is_gfx906(gfx_devices)
+
+    desired_url = pin
+    label = f"ROCm torch ({_torch_index_leaf(pin)})" if pin else ""
+    reason = "explicit ROCm index"
+    clear_spoof = None
+    selected_strix = False
+
+    if pin is None and inferred_gfx and not has_rocm_torch and (gfx_override or not amd_visible):
+        desired_url = _amd_arch_index_url(inferred_gfx)
+        label = f"ROCm torch (inferred {inferred_gfx})"
+        reason = f"{inferred_gfx} inferred while the ROCm runtime is not visible"
+
+    if (
+        pin is None
+        and desired_url is None
+        and _strix_needs_amd_arch_index(rocm_version)
+        and not gfx906_override
+    ):
+        selected, runtime_gfx, physical_gfx, detected = _selected_linux_strix_gfx(
+            inferred_gfx, gfx_devices = gfx_devices, probe_kind = gfx_probe
+        )
+        if selected is not None:
+            desired_url = _amd_arch_index_url(selected)
+            label = "ROCm torch (Strix arch-specific)"
+            reason = f"{selected} is the visible Strix runtime target"
+            clear_spoof = physical_gfx
+            selected_strix = True
+        elif detected:
+            _safe_print(
+                f"   Strix GPU ({', '.join(sorted(detected))}) present but HIP_VISIBLE_DEVICES "
+                f"selects a non-Strix runtime target ({runtime_gfx});\n"
+                f"   skipping AMD per-gfx index override.\n"
+            )
+
+    if (
+        pin is None
+        and desired_url is None
+        and runtime_is_gfx906
+        and _gfx906_needs_legacy_index(rocm_version)
+    ):
+        desired_url = f"{_PYTORCH_WHL_BASE}/{_GFX906_LEGACY_TAG}"
+        label = f"ROCm torch (gfx906, {_GFX906_LEGACY_TAG})"
+        reason = "gfx906 requires the last wheel family that still ships its BLAS kernels"
+
+    if pin is None and desired_url is None:
+        tag = _generic_pytorch_rocm_tag(rocm_version)
+        if tag is not None:
+            desired_url = f"{_PYTORCH_WHL_BASE}/{tag}"
+            label = f"ROCm torch ({tag})"
+            reason = f"ROCm {rocm_version[0]}.{rocm_version[1]}"
+
+    if desired_url is None:
+        return None, has_rocm_torch, runtime_is_gfx906
+
+    reinstall = not has_rocm_torch
+    if has_rocm_torch and (pin is not None or selected_strix):
+        reinstall = _rocm_index_needs_reinstall(desired_url, installed_version)
+    elif (
+        has_rocm_torch
+        and runtime_is_gfx906
+        and _torch_index_leaf(desired_url) == _GFX906_LEGACY_TAG
+    ):
+        reinstall = _GFX906_LEGACY_TAG not in installed_version
+
+    # Clearing a confirmed HSA spoof and reinstalling torch are independent actions.
+    # A matching per-arch wheel needs only the clear; coupling the two would download
+    # and reinstall several gigabytes on every update whose parent shell restored the
+    # stale profile export.
+    if not reinstall and clear_spoof is None:
+        return None, True, runtime_is_gfx906
+    return (
+        _LinuxRocmTorchPlan(
+            index_url = desired_url,
+            packages = _rocm_packages_for_index(desired_url),
+            label = label,
+            reason = reason,
+            install_torch = reinstall,
+            clear_hsa_spoof_gfx = clear_spoof,
+        ),
+        not reinstall,
+        runtime_is_gfx906,
+    )
+
+
+def _linux_rocm_fast_path_exit_code(plan: "_LinuxRocmTorchPlan | None") -> int:
+    """Encode actions for setup.sh without conflating an env clear with an install."""
+    if plan is None:
+        return 3
+    install = plan.install_torch
+    clear = plan.clear_hsa_spoof_gfx is not None
+    if install and clear:
+        return 5
+    if install:
+        return 0
+    if clear:
+        return 4
+    return 3
+
+
 def _ensure_rocm_torch() -> None:
     """Reinstall torch with ROCm wheels when the venv received CPU-only torch.
 
@@ -2892,321 +3161,23 @@ def _ensure_rocm_torch() -> None:
             )
         return
 
-    # ── Linux x86_64 only: PyTorch ROCm wheels are not published for aarch64 ──
-    if platform.machine().lower() not in {"x86_64", "amd64"}:
-        return
-    # An explicit ROCm pin commits to ROCm wheels regardless of the visible GPU (headless / CI).
-    # Mirror _ensure_cuda_torch: skip the NVIDIA/no-AMD/unreadable gates.
-    _rocm_pin = _explicit_rocm_torch_index_url()
-    _inferred_linux_gfx = (
-        _infer_linux_amd_gfx_arch() if (_rocm_pin is None and not IS_WINDOWS) else None
-    )
-    if _rocm_pin is None:
-        # NVIDIA takes precedence on mixed hosts (only if a GPU is usable).
-        if _has_usable_nvidia_gpu():
-            return
-        # _has_rocm_gpu() (rocminfo / amd-smi rows) is the authoritative AMD-host signal;
-        # the old /opt/rocm-or-hipcc gate broke runtime-only ROCm installs.
-        if not _has_rocm_gpu() and not _inferred_linux_gfx:
-            return  # no AMD GPU visible
+    plan, rocm_torch_ready, _runtime_is_gfx906 = _linux_rocm_torch_plan()
 
-    ver = _detect_rocm_version()
-    if ver is None:
-        if _rocm_pin is None and not _inferred_linux_gfx:
-            _safe_print("   ROCm detected but version unreadable -- skipping torch reinstall")
-            return
-        # Explicit pin or inferred gfx: the index drives the install.
-        ver = (0, 0)
-
-    # Probe whether torch links against HIP, capturing the installed ROCm tag for pin-mismatch
-    # detection. Emit ONE "<hip_marker>|<version>" line: marker (HIP version, "rocm" sentinel,
-    # or empty for CPU/CUDA) before "|", wheel version after.
-    try:
-        probe = subprocess.run(
-            [
-                sys.executable,
-                "-c",
-                (
-                    "import torch; "
-                    "hip=getattr(torch.version,'hip','') or ''; "
-                    "ver=getattr(torch,'__version__','').lower(); "
-                    # HIP version if present, else a "rocm" sentinel when only the
-                    # version string flags ROCm; empty marker = CPU/CUDA torch.
-                    "marker=hip if hip else ('rocm' if 'rocm' in ver else ''); "
-                    "print(marker + '|' + ver)"
-                ),
-            ],
-            stdout = subprocess.PIPE,
-            stderr = subprocess.DEVNULL,
-            timeout = 90,
-        )
-    except (OSError, subprocess.TimeoutExpired):
-        probe = None
-    # Last non-empty line, split on the FIRST "|" so the empty HIP field is preserved.
-    _marker_lines = (
-        [ln.strip() for ln in probe.stdout.decode(errors = "replace").splitlines() if ln.strip()]
-        if (probe is not None and probe.returncode == 0)
-        else []
-    )
-    _hip_marker, _sep, _installed_torch_ver = (
-        _marker_lines[-1].partition("|") if _marker_lines else ("", "", "")
-    )
-    # A "|"-delimited line is required; without it treat HIP as absent -> reinstall.
-    has_hip_torch = bool(_sep) and _hip_marker != ""
-
-    # An explicit ROCm pin whose family differs from the installed torch must reinstall, else a
-    # rocm7.2/gfx* pin over an older +rocm6.4/7.1 build never applies. Version-tag heuristic
-    # only: a same-tag per-arch switch (gfx1151 -> gfx120X-all, both +rocm7.13.0) isn't detectable.
-    _rocm_pin_mismatch = (
-        _rocm_pin_family_mismatch(_rocm_pin, _installed_torch_ver)
-        if (has_hip_torch and _rocm_pin is not None)
-        else False
-    )
-
-    rocm_torch_ready = has_hip_torch and not _rocm_pin_mismatch
-
-    # Inferred-gfx path: ROCm runtime missing but install.sh would route to AMD wheels.
-    # Gated on the runtime NOT enumerating a GPU: when it can, the runtime-visible
-    # arch (Strix override / generic below) decides, not cpuinfo -- a mixed Strix
-    # APU + dGPU box with HIP_VISIBLE_DEVICES on the dGPU must not get APU wheels.
-    # An explicit UNSLOTH_ROCM_GFX_ARCH is exempt from that runtime gate (mirrors
-    # install.sh): a visible GPU with an unreadable/unsupported ROCm version must
-    # not silently discard the user's named arch and leave CPU torch in place.
-    _gfx_override_env = (os.environ.get("UNSLOTH_ROCM_GFX_ARCH") or "").strip().lower()
-    if (
-        _inferred_linux_gfx
-        and not has_hip_torch
-        and _rocm_pin is None
-        and (_gfx_override_env or not _has_rocm_gpu())
-    ):
-        index_url = _amd_arch_index_url(_inferred_linux_gfx)
-        if index_url is not None:
-            _torch_pkg, _vision_pkg, _audio_pkg = _WINDOWS_ROCM_TORCH_PKG_SPECS.get(
-                _inferred_linux_gfx, ("torch", "torchvision", "torchaudio")
-            )
+    if plan is not None:
+        if plan.clear_hsa_spoof_gfx is not None:
+            _clear_confirmed_hsa_spoof(plan.clear_hsa_spoof_gfx)
+        if plan.install_torch:
             _safe_print(
-                f"   {_inferred_linux_gfx} inferred (ROCm runtime not visible) -- "
-                f"installing torch from {_strip_index_url_credentials(index_url)}\n"
-                f"   AMD wheels bundle their own ROCm runtime; install the kernel stack "
-                f"for native GPU compute.\n"
+                f"   {plan.reason} -- installing torch from "
+                f"{_strip_index_url_credentials(plan.index_url)}"
             )
             pip_install(
-                f"ROCm torch (inferred {_inferred_linux_gfx})",
+                plan.label,
                 "--force-reinstall",
                 "--no-cache-dir",
-                _torch_pkg,
-                _vision_pkg,
-                _audio_pkg,
+                *plan.packages,
                 "--index-url",
-                index_url,
-                constrain = False,
-            )
-            rocm_torch_ready = True
-
-    # An explicit UNSLOTH_ROCM_GFX_ARCH=gfx906 pins the runtime target to the
-    # MI50 / Radeon VII path; it must win over the Strix probe-order detection
-    # below (a mixed Strix + MI50 host could otherwise route to gfx1151), so the
-    # Strix override is skipped when it is set.
-    _gfx906_arch_override = (os.environ.get("UNSLOTH_ROCM_GFX_ARCH") or "").strip().lower().split(
-        ":"
-    )[0] == "gfx906"
-
-    # Strix Halo / Point (gfx1151 / gfx1150) need torch from AMD's per-gfx index
-    # (2.11+rocm7.13); any generic pytorch.org rocm index lacks the fixes (ROCm 7.1
-    # segfaults in _grouped_mm). See _strix_needs_amd_arch_index for the floor gate.
-    _strix_override_url: "str | None" = None
-    _strix_override_pkgs: "tuple[str, str, str] | None" = None
-    # An explicit ROCm pin is authoritative: never auto-reroute it.
-    if (
-        _strix_needs_amd_arch_index(ver)
-        and _explicit_rocm_torch_index_url() is None
-        and not _gfx906_arch_override
-    ):
-        # One entry per DEVICE: the mask names a device ordinal, so a deduplicated list
-        # picks the wrong card when two GPUs share an arch (gfx1100,gfx1100,gfx1151
-        # would read index 1 as the Strix).
-        gfx_devices = _detect_amd_gfx_codes(dedup = False)
-        # HSA_OVERRIDE_GFX_VERSION=11.0.0 (the circulated Strix workaround) makes ROCr
-        # hand rocminfo the SPOOFED ISA, so a gfx1151 host reports gfx1100 and every
-        # check below misses it (unslothai#7331). Correct the reading back to the
-        # physical arch first, only in the narrow shape that cannot be a real mixed host.
-        _physical_gfx = _hsa_spoofed_physical_gfx(_inferred_linux_gfx, gfx_devices)
-        if _physical_gfx is not None:
-            gfx_devices = [_physical_gfx]
-        gfx_codes = list(dict.fromkeys(gfx_devices))
-        _strix_gfx = {"gfx1151", "gfx1150", "gfx1152"}
-        _detected_strix = _strix_gfx.intersection(gfx_codes)
-        if _detected_strix:
-            # rocminfo links HSA/ROCr directly and never loads HIP, so only
-            # ROCR_VISIBLE_DEVICES filters and renumbers its output; HIP_VISIBLE_DEVICES
-            # and CUDA_VISIBLE_DEVICES (a HIP-layer alias) do not touch it. Re-indexing an
-            # already-ROCR-filtered list applies the mask twice, while skipping the index
-            # for the other two would ignore the pin. amd-smi reads the driver and is
-            # filtered by none of them, so it always indexes.
-            _rocr_applied = (
-                _LAST_AMD_GFX_PROBE == "rocminfo"
-                and _first_set_visible_mask() == "ROCR_VISIBLE_DEVICES"
-            )
-            _runtime_gfx = (
-                gfx_devices[0 if _rocr_applied else _pick_visible_index(len(gfx_devices))]
-                if gfx_devices
-                else None
-            )
-            if _runtime_gfx in _strix_gfx:
-                _selected_gfx = _runtime_gfx
-                _amd_mirror = (
-                    os.environ.get("UNSLOTH_AMD_ROCM_MIRROR") or "https://repo.amd.com/rocm/whl"
-                ).rstrip("/")
-                _strix_override_url = f"{_amd_mirror}/{_selected_gfx}/"
-                _strix_override_pkgs = (
-                    "torch>=2.11.0,<2.12.0",
-                    # Pin companions to the 2.11.x range: the exclusive --index-url could
-                    # otherwise resolve a build for a different torch major (ABI mismatch).
-                    "torchvision>=0.26.0,<0.27.0",
-                    "torchaudio>=2.11.0,<2.12.0",
-                )
-                _safe_print(
-                    f"   {_selected_gfx} (AMD Strix) is the runtime target with ROCm "
-                    f"{ver[0]}.{ver[1]}.\n"
-                    f"   Routing torch install to AMD's arch-specific index\n"
-                    f"   ({_strix_override_url}) which serves torch 2.11.0+rocm7.13.0\n"
-                    f"   with AMD's gfx1150/gfx1151 fixes (more reliable than the generic\n"
-                    f"   pytorch.org rocm7.2 index on ROCm 7.3+ hosts).\n"
-                )
-                # Only on this branch: these wheels carry _selected_gfx kernels, so
-                # the runtime must stop reporting the spoofed arch or they have no
-                # code for the device (#7331). Never on the paths that keep generic
-                # wheels, where the override is the only source of usable kernels.
-                if _physical_gfx is not None:
-                    _clear_confirmed_hsa_spoof(_selected_gfx)
-            else:
-                _gfx_str = ", ".join(sorted(_detected_strix))
-                _safe_print(
-                    f"   Strix GPU ({_gfx_str}) present but HIP_VISIBLE_DEVICES "
-                    f"selects a non-Strix runtime target ({_runtime_gfx});\n"
-                    f"   skipping AMD per-gfx index override.\n"
-                )
-
-    # gfx906 (MI50 / Radeon VII): is this the runtime GPU target? Used below to skip
-    # the generic bitsandbytes wheel (no gfx906 kernels). This must hold even under
-    # an explicit torch-index pin: a gfx906 host that pins rocm6.3 (without also
-    # setting UNSLOTH_ROCM_GFX_ARCH) would otherwise reinstall the prebuilt bnb wheel
-    # over the user's source-built gfx906 bnb. So a pin suppresses only the torch
-    # reroute (_gfx906_override below), NOT the gfx906 detection for the bnb skip.
-    _runtime_is_gfx906 = _gfx906_arch_override or _runtime_target_is_gfx906()
-    # Reroute torch to the last gfx906-capable wheel family (rocm6.3) only when the
-    # host ROCm version would otherwise pick a newer, kernel-less index -- and never
-    # over an explicit pin or an active Strix reroute (the pin/Strix path installs
-    # its own index; only the bnb skip must still apply on those paths).
-    _gfx906_override = (
-        _runtime_is_gfx906
-        and _gfx906_needs_legacy_index(ver)
-        and _explicit_rocm_torch_index_url() is None
-        and _strix_override_url is None
-    )
-    if _gfx906_override:
-        _safe_print(
-            f"   gfx906 (MI50 / Radeon VII / Vega 20) is the runtime target with ROCm "
-            f"{ver[0]}.{ver[1]}.\n"
-            f"   Routing torch install to the {_GFX906_LEGACY_TAG} index: the last wheel\n"
-            f"   family that runs on gfx906 (newer rocm wheels ship without gfx906 BLAS\n"
-            f"   kernels and fail at first use). gfx906 is a community-maintained legacy\n"
-            f"   path: 16-bit LoRA and full finetuning work; bitsandbytes 4-bit QLoRA\n"
-            f"   requires a source build of bitsandbytes for gfx906 (see docs.unsloth.ai/amd).\n"
-        )
-
-    # The Strix override must fire even when has_hip_torch is True: an existing
-    # torch.version.hip == "7.1" is exactly the broken combo it repairs.
-    if _strix_override_url is not None and _strix_override_pkgs is not None:
-        index_url = _strix_override_url
-        _torch_pkg, _vision_pkg, _audio_pkg = _strix_override_pkgs
-        _safe_print(
-            f"   Strix arch-specific override -- installing torch from "
-            f"{_strip_index_url_credentials(index_url)}"
-        )
-        pip_install(
-            "ROCm torch (Strix arch-specific)",
-            "--force-reinstall",
-            "--no-cache-dir",
-            _torch_pkg,
-            _vision_pkg,
-            _audio_pkg,
-            "--index-url",
-            index_url,
-            constrain = False,
-        )
-        rocm_torch_ready = True
-    # gfx906 fires even when has_hip_torch is True: a +rocm7.x build IS the broken
-    # combo it repairs. A torch already on rocm6.3 wheels is left alone (the tag
-    # check below is False, and rocm_torch_ready is already True from has_hip_torch,
-    # so the generic fallback is skipped).
-    elif _gfx906_override and _GFX906_LEGACY_TAG not in _installed_torch_ver:
-        index_url = f"{_PYTORCH_WHL_BASE}/{_GFX906_LEGACY_TAG}"
-        _torch_pkg, _vision_pkg, _audio_pkg = _ROCM_TORCH_PKG_SPECS["_default"]
-        _safe_print(
-            f"   gfx906 legacy override -- installing torch from "
-            f"{_strip_index_url_credentials(index_url)}"
-        )
-        pip_install(
-            f"ROCm torch (gfx906, {_GFX906_LEGACY_TAG})",
-            "--force-reinstall",
-            "--no-cache-dir",
-            _torch_pkg,
-            _vision_pkg,
-            _audio_pkg,
-            "--index-url",
-            index_url,
-            constrain = False,
-        )
-        rocm_torch_ready = True
-    elif not rocm_torch_ready:
-        # Reinstall when torch is not ROCm yet, OR a ROCm build's family differs from a pin.
-        # Gate on rocm_torch_ready (not has_hip_torch alone) so a successful inferred-gfx
-        # install above is not overwritten by the generic pytorch.org/rocmX.Y path -- that
-        # would undo the fresh-ROCm/no-/dev/kfd repair this path exists for (Codex P1 #7305).
-        # Honour a ROCm pin verbatim; else pick the newest wheel tag <= host.
-        _override_idx = _explicit_rocm_torch_index_url()
-        if _override_idx is not None:
-            index_url = _override_idx
-            tag = _torch_index_leaf(index_url)
-        else:
-            tag = next(
-                (
-                    t
-                    for (maj, mn), t in sorted(_ROCM_TORCH_INDEX.items(), reverse = True)
-                    if ver >= (maj, mn)
-                ),
-                None,
-            )
-        if tag is None:
-            _safe_print(
-                f"   No PyTorch wheel for ROCm {ver[0]}.{ver[1]} -- skipping torch reinstall"
-            )
-        else:
-            if _override_idx is None:
-                index_url = f"{_PYTORCH_WHL_BASE}/{tag}"
-            _safe_print(
-                f"   ROCm torch -- installing from {_strip_index_url_credentials(index_url)}"
-            )
-            # Only the _grouped_mm-bug gfx arches need the 2.11 spec; other gfx indexes ship
-            # <2.11 and stay on the default range (matches install.ps1 / setup.ps1).
-            if tag in _ROCM_GFX_TORCH211_LEAVES:
-                _torch_pkg, _vision_pkg, _audio_pkg = _ROCM_TORCH_PKG_SPECS["rocm7.2"]
-            elif tag.startswith("gfx"):
-                _torch_pkg, _vision_pkg, _audio_pkg = _ROCM_TORCH_PKG_SPECS["_default"]
-            else:
-                _torch_pkg, _vision_pkg, _audio_pkg = _ROCM_TORCH_PKG_SPECS.get(
-                    tag, _ROCM_TORCH_PKG_SPECS["_default"]
-                )
-            pip_install(
-                f"ROCm torch ({tag})",
-                "--force-reinstall",
-                "--no-cache-dir",
-                _torch_pkg,
-                _vision_pkg,
-                _audio_pkg,
-                "--index-url",
-                index_url,
+                plan.index_url,
                 constrain = False,
             )
             rocm_torch_ready = True
@@ -3309,12 +3280,14 @@ def _infer_no_torch() -> bool:
 
     Precedence: UNSLOTH_NO_TORCH (install.sh / install.ps1 export it, "false"
     included, so an explicit value always wins) -> the mode recorded in this
-    venv's install manifest -> platform detection, so Intel Macs use GGUF-only
-    mode even when invoked from ``unsloth studio update``.
+    venv's install manifest or marker -> platform detection, so Intel Macs use GGUF-only mode
+    even when invoked from ``unsloth studio update``.
 
     The manifest tier is what keeps ``unsloth studio update`` in no-torch mode:
     it injects no env var, so without it every update reinstalls torch into a
-    GGUF-only venv. Note setup.ps1 resolves the mode itself and re-exports
+    GGUF-only venv. A legacy manifest without a recorded mode remains unknown:
+    missing torch is also consistent with a damaged normal install and must stay
+    repairable. Note setup.ps1 resolves the mode itself and re-exports
     UNSLOTH_NO_TORCH, because it drops the manifest before invoking this script.
 
     An empty value counts as unset: PowerShell cannot represent a set-but-empty
@@ -4733,4 +4706,18 @@ def install_python_stack() -> int:
 
 
 if __name__ == "__main__":
+    if sys.argv[1:2] == ["--rocm-fast-path-needs-repair"]:
+        if len(sys.argv) != 2:
+            sys.exit(2)
+        # The parent shell must apply a confirmed HSA clear itself because a child
+        # process cannot mutate its environment. Keep that action independent from
+        # the dependency-pass decision so a matching wheel is never reinstalled.
+        #
+        #   0 = install torch
+        #   3 = no action
+        #   4 = clear HSA override only
+        #   5 = install torch and clear HSA override
+        #
+        # Other statuses remain startup/import failures for setup.sh to diagnose.
+        sys.exit(_linux_rocm_fast_path_exit_code(_linux_rocm_torch_plan()[0]))
     sys.exit(install_python_stack())

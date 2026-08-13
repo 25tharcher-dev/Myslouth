@@ -29,9 +29,9 @@ trap 'rm -rf "$WORK"' EXIT
 awk '/_setup_pin="\$\{UNSLOTH_TORCH_INDEX_URL/{on=1} on && /^    elif \[ -n "\$INSTALLED_VER"/{exit} on{print}' \
     "$SETUP_SH" > "$WORK/blk.sh"
 [ -s "$WORK/blk.sh" ] || { echo "FATAL: escape block not found in $SETUP_SH" >&2; exit 1; }
-# An extraction that lost any of the three moving parts would make cases below pass vacuously.
+# Require all three XPU arms and the delegated AMD arm so extraction cannot pass vacuously.
 _arms=$(grep -c '_SKIP_PYTHON_DEPS=false' "$WORK/blk.sh")
-[ "$_arms" = "3" ] || { echo "FATAL: expected 3 escape arms, extracted $_arms" >&2; exit 1; }
+[ "$_arms" = "4" ] || { echo "FATAL: expected 4 escape arms, extracted $_arms" >&2; exit 1; }
 for _need in _setup_pin_leaf _setup_pin_is_xpu _setup_generic_triton _setup_pin_known_nonxpu \
              _setup_known_nonxpu_leaf; do
     grep -q "$_need" "$WORK/blk.sh" || { echo "FATAL: extraction lost $_need" >&2; exit 1; }
@@ -66,12 +66,16 @@ make_venv() {
     printf '%s' "$_v"
 }
 
-# Echoes the resulting _SKIP_PYTHON_DEPS. $2 is the pin (empty for none).
+# $4 and $5 default to a host without an AMD GPU so XPU cases isolate their own arms.
 escape() {
     (
         VENV_DIR="$1"
         UNSLOTH_TORCH_INDEX_URL="$2"
         UNSLOTH_TORCH_INDEX_FAMILY="${3-}"
+        _setup_amd_detected="${4-false}"
+        _setup_nvidia_usable="${5-false}"
+        _setup_active_site_packages="$1/lib/python3.12/site-packages"
+        _setup_torch_version_file="$_setup_active_site_packages/torch/version.py"
         _SKIP_PYTHON_DEPS=true
         # shellcheck disable=SC2317
         substep() { :; }
@@ -134,7 +138,7 @@ check "cpu pin over xpu wheel"    "$(escape "$(make_venv '2.9.1+xpu' no C)" "htt
 check "gfx pin over xpu wheel"    "$(escape "$(make_venv '2.9.1+xpu' no D)" "https://repo.radeon.com/whl/gfx1151")" false
 check "FAMILY=cu128 over xpu wheel" "$(escape "$(make_venv '2.9.1+xpu' no E)" "" "cu128")" false
 check "rocm7.2 dotted pin over xpu wheel" "$(escape "$(make_venv '2.9.1+xpu' no B2)" "https://download.pytorch.org/whl/rocm7.2")" false
-# gfx is a PREFIX family on every side, because gfx120x-all is a real Radeon index leaf.
+# Supported gfx families are exact, including the compound gfx120x-all leaf.
 check "gfx120x-all pin over xpu wheel" "$(escape "$(make_venv '2.9.1+xpu' no D2)" "https://repo.radeon.com/whl/gfx120x-all")" false
 # EXACT families only: a leaf that merely STARTS with one is a custom verbatim pin the shared
 # classifiers never repair, so escaping on it would force a pass every update for nothing. A
@@ -144,6 +148,7 @@ check "custom cu-private over xpu"      "$(escape "$(make_venv '2.9.1+xpu' no G)
 check "custom cu128-private over xpu"   "$(escape "$(make_venv '2.9.1+xpu' no G2)" "https://mirror/whl/cu128-private")" true
 check "custom cu128rc1 over xpu"        "$(escape "$(make_venv '2.9.1+xpu' no G3)" "https://mirror/whl/cu128rc1")" true
 check "custom rocm7.2-private over xpu" "$(escape "$(make_venv '2.9.1+xpu' no F2)" "https://mirror/whl/rocm7.2-private")" true
+check "custom gfx1151-private over xpu" "$(escape "$(make_venv '2.9.1+xpu' no F3)" "https://mirror/whl/gfx1151-private")" true
 check "custom rocm7. over xpu"          "$(escape "$(make_venv '2.9.1+xpu' no F3)" "https://mirror/whl/rocm7.")" true
 check "custom rocm7.2.1 over xpu"       "$(escape "$(make_venv '2.9.1+xpu' no F4)" "https://mirror/whl/rocm7.2.1")" true
 check "custom cpu-private over xpu"     "$(escape "$(make_venv '2.9.1+xpu' no F5)" "https://mirror/whl/cpu-private")" true
@@ -179,6 +184,7 @@ if [ -f "$PY_STACK" ] && command -v python3 >/dev/null 2>&1; then
     _corpus="cpu cu118 cu126 cu128 cu130 rocm6.3 rocm6.4 rocm7.0 rocm7.2 gfx90a gfx1151
              gfx120x-all xpu cu128-private cu128rc1 cu128.1 cu-private rocm-current rocm7.
              rocm7.2.1 rocm7.2-private rocm.4 cpu-private gfx-private private-xpu cu rocm gfx"
+    _corpus="$_corpus gfx1151-private gfx110x-all-private gfx9999"
     _pyout=$(cd "$(dirname "$PY_STACK")" && python3 -c '
 import sys, install_python_stack as m
 for leaf in sys.argv[1:]:
@@ -194,6 +200,7 @@ for leaf in sys.argv[1:]:
     done <<EOF
 $_pyout
 EOF
+
 fi
 
 echo "Results: $PASS passed, $FAIL failed"

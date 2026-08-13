@@ -200,9 +200,9 @@ def set_no_torch_marker(no_torch: bool, root: Optional[Path] = None) -> None:
 def recorded_no_torch(root: Optional[Path] = None) -> Optional[bool]:
     """The mode this venv was installed with, or None when unknown.
 
-    None means nothing recorded it: no manifest key and no marker. Callers must
-    fall back to their own detection on None and never to False, so an install
-    made before either existed is not silently switched out of no-torch mode.
+    The manifest key and marker are affirmative evidence. None means neither
+    recorded the mode, so callers must fall back to platform detection rather
+    than infer intent from the current package contents.
     """
     manifest = read_manifest(root)
     if manifest is not None:
