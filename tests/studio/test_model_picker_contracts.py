@@ -1693,14 +1693,27 @@ def test_a_lost_generate_post_must_prove_it_reached_the_backend():
     fn = src[src.index("async function settleLostGeneration") :]
     fn = fn[: fn.index("\n}\n")]
     assert "sawActive" in fn
+    assert "did not reach the server" in fn
     # The proof used to be an inline knownIds set; it is now a baseline handed
     # to hasUnknownRecord in lib/gallery-flags.ts. Same proof, named helper, so
     # the assertion follows it rather than pinning the old spelling.
     assert "hasUnknownRecord(" in fn
-    assert "baseline" in fn
-    assert "did not reach the server" in fn
+    assert "hasUnknownRecord(\n        baseline," in fn
+    # The caller still snapshots the ids BEFORE the POST and passes them in.
+    # Pin the data flow, not three strings that can each be present while the
+    # baseline handed to the probe is a fresh one taken after the POST.
+    assert "new Set(galleryCache.images.map((image) => image.id))" in src
+    baseline = src.index("const probeBaseline = newRecordProbeBaseline(")
+    assert baseline < src.index("await generateDiffusionImage(", baseline)
+    assert "settleLostGeneration(() => isMounted.current, probeBaseline)" in src
+
     flags = _read("lib/gallery-flags.ts")
     assert "export async function hasUnknownRecord" in flags
+    # An unknown row is the proof, and only an unpinned one counts.
+    assert "return !baseline.knownIds.has(record.id);" in flags
+    # Inconclusive listings must refuse to claim proof, else a submission that
+    # never landed reads as a finished image, which is the bug this guards.
+    assert "if (!baseline.canJudgeUnpinned) return false;" in flags
 
 
 def test_parallel_slots_setting_wired_end_to_end():
@@ -2108,7 +2121,7 @@ def test_vulkan_inference_devices_are_the_pickable_set():
     # The Vulkan inventory is authoritative even while its probe is temporarily
     # empty. Falling through would expose physical CUDA/ROCm IDs in an ordinal
     # picker and make DiffusionGemma offer a selection the route rejects.
-    assert "const inference = data?.inference_gpu; " 'if (inference?.backend === "vulkan") {' in src
+    assert 'const inference = data?.inference_gpu; if (inference?.backend === "vulkan") {' in src
     # A confirmed-Vulkan backend with no enumerated devices yet must return no
     # devices, not fall through to the torch/CUDA inventory below.
     assert "if (!(inference.devices ?? []).length) return [];" in src
@@ -3363,15 +3376,19 @@ def test_the_gguf_footprint_is_resolved_per_dependency_group_not_per_repo():
     )
     # Representatives are derived per key, not once for the listing.
     group = src.split("const footprintVariants = useMemo(", 1)[1]
-    group = group.split("}, [displayVariants, effectiveRecommended]);", 1)[0]
+    group = group.split("}, [displayVariants, effectiveRecommendedByGroup]);", 1)[0]
     assert "new Map<string, GgufVariantDetail>()" in group
     assert 'const key = variant.dependency_key ?? "";' in group
-    # The recommended quant still wins, but only inside its own group.
-    # effectiveRecommended went from a single quant to a SET of them, so the
-    # representative test is membership rather than equality. The contract is
-    # unchanged: the recommended quant represents its own group when it has one.
-    assert "effectiveRecommended.has(variant.quant)" in group
-    assert "!effectiveRecommended.has(current.quant)" in group
+    # The recommended quant still wins, and only inside its own group. Main
+    # tracked the source through effectiveRecommended becoming a SET and
+    # asserted membership in it; but that set is flattened across groups, so it
+    # blesses the other group's pick when two families in one repo share quant
+    # names. The lookup is now keyed by group, so pin that instead, and pin
+    # that the flattened set is gone from this block rather than merely unused.
+    assert "effectiveRecommendedByGroup.get(key)" in group
+    assert "variant.quant === recommended" in group
+    assert "current.quant !== recommended" in group
+    assert "effectiveRecommended.has(" not in group
 
 
 def test_every_footprint_group_gets_its_own_resolve_call():
