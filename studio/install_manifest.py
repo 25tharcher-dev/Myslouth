@@ -40,6 +40,13 @@ NO_TORCH_TRUTHY: Tuple[str, ...] = ("1", "true", "yes", "on")
 # the next update, which then tries to delete the venv it is running out of.
 NO_TORCH_MARKER = ".unsloth-no-torch"
 
+# Same contract as NO_TORCH_MARKER, for the ARM64 inference-only tier: Windows on
+# ARM has no win_arm64 wheel for pyarrow (via datasets), sqlite-vec or tiktoken, so
+# when no x64 interpreter can be obtained the install drops those and training with
+# it (issue #8495). Like no-torch this must outlive both the dropped manifest and a
+# killed pass, or the next `unsloth studio update` re-adds datasets and fails again.
+NO_DATASETS_MARKER = ".unsloth-no-datasets"
+
 # Fingerprinted into the manifest, relative to studio/backend/requirements/.
 # Editing one (a --local install) invalidates it and forces a dependency pass.
 TRACKED_REQUIREMENT_FILES: Tuple[str, ...] = (
@@ -50,6 +57,27 @@ TRACKED_REQUIREMENT_FILES: Tuple[str, ...] = (
     "no-torch-runtime.txt",
     "single-env/data-designer-deps.txt",
     "single-env/data-designer.txt",
+    # Lifts the pins that predate their package's first win_arm64 wheel (pymupdf, av,
+    # scikit-learn, cryptography). On the ARM64 tier this file DECIDES the installed
+    # version, so leaving it untracked lets a --local edit change what the next pass
+    # would install while requirement_digests() still reports the environment current.
+    "single-env/overrides-win-arm64.txt",
+)
+
+# Entries in studio.txt that the ARM64 inference-only tier deliberately never
+# installs, so verification must not demand them back. Kept in step with
+# install_python_stack.NO_DATASETS_SKIP_PACKAGES, which is the full list; only the
+# members that studio.txt actually names matter here, because studio.txt is the one
+# file verify_install() checks. Canonical (PEP 503) names.
+NO_DATASETS_OMITTED_REQUIREMENTS: Tuple[str, ...] = (
+    "datasets",
+    "pandas",
+    "sqlite-vec",
+    "ddgs",
+    "trl",
+    "tiktoken",
+    "hf-transfer",
+    "tensorboard",
 )
 
 # The import chain studio/backend/run.py walks on startup.
@@ -127,6 +155,7 @@ def write_manifest(
     steps_total: int = 0,
     package_name: str = "unsloth",
     no_torch: Optional[bool] = None,
+    no_datasets: Optional[bool] = None,
 ) -> Optional[Path]:
     """Record a completed install. Never raises: no manifest reads as incomplete,
     which is the safe answer."""
@@ -149,6 +178,9 @@ def write_manifest(
     # exports nothing and would otherwise reinstall torch into a GGUF-only venv.
     if no_torch is not None:
         payload["no_torch"] = bool(no_torch)
+    # Same additive contract, for the ARM64 inference-only tier.
+    if no_datasets is not None:
+        payload["no_datasets"] = bool(no_datasets)
     path = manifest_path(root)
     try:
         tmp = path.with_suffix(".json.tmp")
@@ -222,6 +254,48 @@ def recorded_no_torch(root: Optional[Path] = None) -> Optional[bool]:
     return None
 
 
+def no_datasets_marker_path(root: Optional[Path] = None) -> Path:
+    return (root or venv_root()) / NO_DATASETS_MARKER
+
+
+def set_no_datasets_marker(no_datasets: bool, root: Optional[Path] = None) -> None:
+    """Record the ARM64 inference-only tier. Never raises.
+
+    Mirrors set_no_torch_marker exactly, including the removal arm: an ARM64 venv
+    later rebuilt on an x64 interpreter must not keep answering "no datasets".
+    """
+    path = no_datasets_marker_path(root)
+    try:
+        if no_datasets:
+            path.write_text("", encoding = "utf-8")
+        else:
+            path.unlink(missing_ok = True)
+    except OSError:
+        pass
+
+
+def recorded_no_datasets(root: Optional[Path] = None) -> Optional[bool]:
+    """The tier this venv was installed with, or None when unknown.
+
+    None means nothing recorded it, and callers fall back to their own detection --
+    never to False, or an install made before this key existed would be silently
+    switched back to a tier its interpreter cannot resolve.
+    """
+    manifest = read_manifest(root)
+    if manifest is not None:
+        value = manifest.get("no_datasets")
+        if isinstance(value, bool):
+            return value
+        if isinstance(value, str):
+            return value.strip().lower() in NO_TORCH_TRUTHY
+    try:
+        if no_datasets_marker_path(root).exists():
+            return True
+    except OSError:
+        pass
+    return None
+
+
 def _parse_requirement_line(line: str) -> Optional[Tuple[str, str, str]]:
     """(distribution name, marker, specifier) for a requirement, or None.
 
@@ -280,7 +354,9 @@ def _version_satisfies(version: str, specifier: str) -> bool:
 
 
 def missing_requirements(
-    req_file: Optional[Path] = None, installed: Optional[Dict[str, str]] = None
+    req_file: Optional[Path] = None,
+    installed: Optional[Dict[str, str]] = None,
+    omit: Optional[Tuple[str, ...]] = None,
 ) -> List[str]:
     """Distribution names that are missing or outside their required versions.
 
@@ -289,6 +365,9 @@ def missing_requirements(
 
     `installed` (canonical distribution name -> version) checks a venv other
     than the one running this code, which importlib.metadata cannot see.
+
+    `omit` names distributions this install tier never installs, so their absence
+    is the intended state rather than a broken venv.
     """
     from importlib.metadata import PackageNotFoundError, distribution
 
@@ -298,12 +377,15 @@ def missing_requirements(
     except OSError:
         return []
 
+    omitted = {_canonical(name) for name in (omit or ())}
     missing: List[str] = []
     for line in lines:
         parsed = _parse_requirement_line(line)
         if parsed is None:
             continue
         name, marker, specifier = parsed
+        if _canonical(name) in omitted:
+            continue
         if not _marker_applies(marker):
             continue
         if installed is not None:
@@ -339,10 +421,19 @@ def verify_install(
     would answer for the venv the caller happens to be running in.
     """
     reqs = req_root or requirements_root()
-    missing = missing_requirements(reqs / BOOT_REQUIREMENT_FILE, installed = installed)
+    manifest = read_manifest(root)
+
+    # The ARM64 inference-only tier omits studio.txt entries with no win_arm64 wheel
+    # (datasets, pandas, sqlite-vec, ddgs) on purpose. Demanding them back here would
+    # report `studio_deps_missing` on every single verification of a perfectly
+    # complete tier install: `studio setup` would force another dependency pass each
+    # invocation, and verify-install / the desktop preflight would reject it. Read the
+    # tier the install actually recorded, not the platform, so an environment moved
+    # between tiers is judged by the rule it was built under.
+    omit = NO_DATASETS_OMITTED_REQUIREMENTS if recorded_no_datasets(root) else None
+    missing = missing_requirements(reqs / BOOT_REQUIREMENT_FILE, installed = installed, omit = omit)
     deps_ok = not missing
 
-    manifest = read_manifest(root)
     manifest_ok = False
     reason: Optional[str] = None
 

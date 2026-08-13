@@ -182,6 +182,13 @@ if _backend_dir not in sys.path:
 # TLS-inspecting proxy certifi alone rejects every Hub request.
 from utils.native_tls import activate_native_tls
 
+# Cheap and import-safe without the library present: find_spec only, no datasets import.
+from utils.datasets_availability import (
+    datasets_available,
+    require_datasets_http,
+    unavailable_detail as datasets_unavailable_detail,
+)
+
 activate_native_tls()
 
 # `uvicorn main:app` bypasses run.py; seed thread caps here too.
@@ -1365,8 +1372,23 @@ app.include_router(settings_router, prefix = "/api/settings", tags = ["settings"
 app.include_router(mcp_servers_router, prefix = "/api/mcp/servers", tags = ["mcp"])
 app.include_router(prompts_router, prefix = "/api/prompts", tags = ["prompts"])
 app.include_router(profile_stats_router, prefix = "/api/profile", tags = ["profile"])
-app.include_router(datasets_router, prefix = "/api/datasets", tags = ["datasets"])
-app.include_router(data_recipe_router, prefix = "/api/data-recipe", tags = ["data-recipe"])
+# Both gated for the same reason as /api/hub/datasets. /api/datasets is the retained
+# compatibility alias an older client still calls, and it reaches the same formatting
+# service and its lazy `from datasets import Dataset, load_dataset`; Data Recipes reads
+# seeds through pandas and `datasets.load_dataset`, and this tier ships neither. Without
+# the dependency each answers 500 plus a traceback where the tier promises a stated 503.
+app.include_router(
+    datasets_router,
+    prefix = "/api/datasets",
+    tags = ["datasets"],
+    dependencies = [Depends(require_datasets_http)],
+)
+app.include_router(
+    data_recipe_router,
+    prefix = "/api/data-recipe",
+    tags = ["data-recipe"],
+    dependencies = [Depends(require_datasets_http)],
+)
 app.include_router(llama_router, prefix = "/api/llama", tags = ["llama"])
 app.include_router(whisper_router, prefix = "/api/whisper", tags = ["whisper"])
 app.include_router(export_router, prefix = "/api/export", tags = ["export"])
@@ -1434,6 +1456,16 @@ def _hardware_snapshot() -> Optional[tuple[bool, Optional[str], Optional[str]]]:
     `device_type` as authoritative, and the sidebar's recovery poll runs only while it reads
     `chat_only_reason == "mlx_unavailable"`, so one such reply hides Train for the session.
     """
+    # Ahead of the detection guard, deliberately: an install without the datasets
+    # library cannot train on ANY device, so this verdict does not depend on the
+    # hardware pass and never changes once the install is in that tier. Reporting
+    # "still detecting" instead would leave the UI polling for a verdict that is
+    # already known, and reporting the hardware pass's own answer would tell an ARM64
+    # Windows box that training is available (issue #8495). Not inside
+    # detect_hardware(): every training-capable branch there returns early, and this
+    # is the one place the verdict is published.
+    if not datasets_available():
+        return True, "datasets_unavailable", datasets_unavailable_detail()
     for _ in range(3):
         if not _hw_module.DETECTION_COMPLETE.is_set():
             return None
