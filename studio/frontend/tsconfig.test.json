@@ -26,5 +26,9 @@
       "@/*": ["./src/*"]
     }
   },
-  "include": ["tests"]
+  // The app's ambient declarations too. A test that imports a src module which reaches
+  // one of the app's larger graphs (any import of the chat runtime store does) pulls
+  // in files that rely on these globals, and without them the check fails on a file
+  // the test never touches.
+  "include": ["tests", "src/**/*.d.ts"]
 }
