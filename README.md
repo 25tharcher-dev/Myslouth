@@ -160,12 +160,14 @@ curl -fsSL https://unsloth.ai/install.sh | sh
 ```
 Use the same command to update.
 
-To force the Vulkan llama.cpp backend, set `UNSLOTH_FORCE_VULKAN=1` **before installing or updating**. The setting selects the llama.cpp binary bundle, so setting it only when launching Studio cannot replace an existing CPU bundle:
+To force the Vulkan llama.cpp backend, set `UNSLOTH_LLAMA_CPP_BACKEND=vulkan` **before installing or updating**. The setting selects the llama.cpp binary bundle, so setting it only when launching Studio cannot replace an existing CPU bundle:
 
 ```bash
-export UNSLOTH_FORCE_VULKAN=1
+export UNSLOTH_LLAMA_CPP_BACKEND=vulkan
 curl -fsSL https://unsloth.ai/install.sh | sh
 ```
+
+This is the path for the AMD GPUs ROCm PyTorch does not cover: Polaris (RX 470/480/570/580/590) and RDNA 1 (RX 5500/5600/5700). torch stays on CPU there, so training and GPU inference are unavailable, but GGUF chat runs on the GPU through Vulkan. Not every pre-RDNA 2 card is in this group: Vega 20 (Radeon VII, MI50, `gfx906`) keeps a ROCm PyTorch path and the installer routes it there. The older `UNSLOTH_FORCE_VULKAN=1` still works and is read when `UNSLOTH_LLAMA_CPP_BACKEND` is unset.
 
 #### Windows:
 ```powershell
@@ -176,7 +178,7 @@ Use the same command to update.
 To force the Vulkan llama.cpp backend, set the environment variable before running the installer or updater:
 
 ```powershell
-$env:UNSLOTH_FORCE_VULKAN=1
+$env:UNSLOTH_LLAMA_CPP_BACKEND="vulkan"
 irm https://unsloth.ai/install.ps1 | iex
 ```
 
