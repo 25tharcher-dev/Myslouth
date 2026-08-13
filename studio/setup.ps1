@@ -1070,6 +1070,39 @@ function Test-TorchXpuAvailable {
     return ($probe.Ok -and $probe.Output -match '(?m)^\s*True\s*$')
 }
 
+# What does torch itself see? The step "gpu" line comes from hipinfo / nvidia-smi / the marketing
+# name table; the backend's verdict is torch.cuda.is_available() in its own process. The two share
+# no state, so a host whose torch cannot open the device is told "AMD ROCm (gfx1201)" and then runs
+# CPU-only with "No visible GPU" (#8473). Diagnosis only: no caller routes on this.
+# Answered False (timeout, crash, no torch) is NOT the same fact as SeesGpu False: a probe that did
+# not answer says nothing about the GPU, and reading it as "no GPU" accuses without evidence.
+function Get-TorchGpuVisibility {
+    param([string]$PythonExe, [int]$TimeoutSec = 90)
+    $result = [pscustomobject]@{
+        Answered = $false; SeesGpu = $false; SeesXpu = $false; DeviceCount = 0
+        TorchVersion = ""; Hip = ""; Error = ""
+    }
+    # One -c line, so no double quotes (Invoke-BoundedPythonProbe wraps $Code in them).
+    $code = "import torch; print('UNSLOTHTORCHGPU=' + ('1' if torch.cuda.is_available() else '0') + " +
+        "'|' + str(torch.cuda.device_count()) + '|' + torch.__version__ + " +
+        "'|' + str(getattr(torch.version, 'hip', None) or '') + " +
+        "'|' + ('1' if (hasattr(torch, 'xpu') and torch.xpu.is_available()) else '0'))"
+    $probe = Invoke-BoundedPythonProbe -PythonExe $PythonExe -Code $code -TimeoutSec $TimeoutSec
+    $result.Error = $probe.Error
+    # Line-anchored like every other probe here, so a stdout banner cannot be read as the answer.
+    if ($probe.Ok -and $probe.Output -match '(?m)^UNSLOTHTORCHGPU=([01])\|(\d+)\|(\S*)\|(\S*)\|([01])\s*$') {
+        $result.Answered = $true
+        $result.SeesGpu = ($Matches[1] -eq "1")
+        $result.DeviceCount = [int]$Matches[2]
+        $result.TorchVersion = $Matches[3]
+        $result.Hip = $Matches[4]
+        # Asked in the same bounded probe as CUDA, so suppression turns on a usable runtime, not
+        # the wheel label: a +xpu wheel with a dead Intel runtime answers 0 and is still reported.
+        $result.SeesXpu = ($Matches[5] -eq "1")
+    }
+    return $result
+}
+
 # Post-install XPU runtime check. A WMI name match says the part is XPU-capable, not that the
 # compute runtime works: on an old Intel driver the wheel installs fine, never initializes, and
 # unsloth/device_type.py raises NotImplementedError at import -- a hard crash, not a chat-only
@@ -2128,6 +2161,19 @@ function Test-VisibleDevicesPinned {
     return $false
 }
 
+# True when the FIRST mask that is set hides every device ("" or "-1"), first-set-wins like
+# Resolve-VisibleGpuIndex and the runtime. Untyped: a [string[]] cast turns an unset $env: read
+# from $null into "", which reads as hide-all and would mute every host.
+function Test-VisibleMaskHidesAll {
+    param($Masks)
+    foreach ($mask in @($Masks)) {
+        if ($null -eq $mask) { continue }
+        $value = "$mask".Trim()
+        return ($value -eq "" -or $value -eq "-1")
+    }
+    return $false
+}
+
 # The one mask -> index resolver for every pick site below; the sites used to inline
 # their own expressions and disagreed (hipinfo rejected " 1 ", amd-smi rejected "1,0"),
 # and a mask Resolve-ShadowingGfxPick honours but the index ignores lands on GPU 0, the
@@ -2605,8 +2651,21 @@ if (-not $HasNvidiaSmi -and -not $AmdHasGpuWheels) {
     }
 }
 
+# What the summary below ANNOUNCED, recorded by the branch that printed it, so the torch
+# reconciliation quotes the same GPU instead of re-deriving one from the detection flags. Those
+# disagree: with an Intel Arc next to an AMD card whose arch gets no ROCm wheels, Intel wins the
+# summary while $script:ROCmGfxArch stays populated, and the reconciliation named an AMD GPU nobody
+# announced. $null = nothing to reconcile: no accelerator, or an AMD card outside
+# $_rocmWheelArches, which gets CPU torch by design ("not in supported arch list") -- unless a pin
+# overrides that, since the pinned ROCm path routes a gfx*/rocm* leaf through the GPU index
+# whatever the arch. The leaf must be non-empty: $null -ne "cpu" is true in PowerShell and would
+# announce on every unpinned host.
+$_amdPinLeaf = Get-TorchIndexLeaf (Get-PinnedTorchIndexUrl)
+$_amdPinIsGpu = [bool]$_amdPinLeaf -and ($_amdPinLeaf -ne "cpu")
+$script:GpuSummaryAnnounced = $null
 if ($HasNvidiaSmi) {
     step "gpu" "NVIDIA GPU detected"
+    $script:GpuSummaryAnnounced = "NVIDIA GPU"
 } elseif ($script:IsIntelXpu) {
     # Ranks above every AMD branch: only true when AMD gets no GPU wheel ($AmdHasGpuWheels gates
     # the scan above), so those branches would all end on CPU torch.
@@ -2615,8 +2674,12 @@ if ($HasNvidiaSmi) {
     substep "$IntelGpuLabel"
     substep "PyTorch XPU (SYCL) wheels provide training and GPU inference on this GPU." "Cyan"
     Write-StudioLine ""
+    $script:GpuSummaryAnnounced = "Intel GPU"
 } elseif ($HasROCm) {
     step "gpu" $ROCmGpuLabel
+    $script:GpuSummaryAnnounced = if ($AmdHasGpuWheels -or $_amdPinIsGpu) {
+        if ($script:ROCmGfxArch) { "AMD GPU ($script:ROCmGfxArch)" } else { "AMD GPU" }
+    } else { $null }
     $hipSdkPath = if ($env:HIP_PATH) { $env:HIP_PATH } elseif ($env:ROCM_PATH) { $env:ROCM_PATH } else { "on system PATH" }
     substep "HIP SDK: $hipSdkPath"
     if ($script:ROCmVersionFull) { substep "hipconfig: $script:ROCmVersionFull" }
@@ -2626,6 +2689,9 @@ if ($HasNvidiaSmi) {
     Write-StudioLine ""
     step "gpu" "AMD GPU detected -- not ROCm-accessible$sdkVer" "Yellow"
     substep "Detected: $ROCmGpuLabel" "Yellow"
+    $script:GpuSummaryAnnounced = if ($AmdHasGpuWheels -or $_amdPinIsGpu) {
+        if ($script:ROCmGfxArch) { "AMD GPU ($script:ROCmGfxArch)" } else { "AMD GPU" }
+    } else { $null }
     substep "[WARN] HIP SDK is installed but hipinfo reports no ROCm-capable device." "Yellow"
     substep "       This is a driver issue, not an SDK issue." "Yellow"
     substep "       Ensure the ROCm compute driver is installed alongside the display driver:" "Yellow"
@@ -2638,6 +2704,9 @@ if ($HasNvidiaSmi) {
     substep "Detected: $ROCmGpuLabel" "Cyan"
     substep "GPU PyTorch uses AMD's bundled-runtime ROCm wheels -- HIP SDK not required (optional)." "Cyan"
     Write-StudioLine ""
+    $script:GpuSummaryAnnounced = if ($AmdHasGpuWheels -or $_amdPinIsGpu) {
+        if ($script:ROCmGfxArch) { "AMD GPU ($script:ROCmGfxArch)" } else { "AMD GPU" }
+    } else { $null }
 } elseif ($ROCmGpuLabel) {
     Write-StudioLine ""
     step "gpu" "AMD GPU detected -- arch unknown" "Yellow"
@@ -2646,6 +2715,8 @@ if ($HasNvidiaSmi) {
     substep "UNSLOTH_ROCM_GFX_ARCH to enable GPU ROCm PyTorch:" "Yellow"
     substep "https://rocm.docs.amd.com/en/latest/deploy/windows/index.html" "Yellow"
     Write-StudioLine ""
+    # No arch means no GPU torch, so nothing to reconcile -- unless a pin installs a GPU wheel here.
+    $script:GpuSummaryAnnounced = if ($_amdPinIsGpu) { "AMD GPU" } else { $null }
 } else {
     Write-StudioLine ""
     step "gpu" "none (chat-only / GGUF)" "Yellow"
@@ -5088,6 +5159,70 @@ if ($stackExit -ne 0) {
     step "python" "dependencies up to date"
     # Restore ErrorActionPreference (was lowered for pip/python section)
     $ErrorActionPreference = $prevEAP
+}
+
+# ── Does PyTorch see the GPU this installer announced? ──
+# Outside the fast-path gate above on purpose: the reported case is an update that prints "AMD
+# ROCm (gfx1201)" and then "dependencies up to date", so a check nested inside the dependency pass
+# would stay silent on exactly the run being complained about (#8473).
+# Loud, never fatal: a timeout or crash means the probe failed, not that the GPU is missing, and
+# even a confirmed mismatch leaves a working chat-only Studio. Nothing below changes routing.
+# Quoted from $script:GpuSummaryAnnounced rather than re-derived from the detection flags, which
+# disagree with an Intel Arc next to an AMD card whose arch gets no ROCm wheels: the summary
+# announces Intel and $script:ROCmGfxArch is still set.
+$_gpuCheckAnnounced = $script:GpuSummaryAnnounced
+$_gpuCheckPy = Join-Path $VenvDir "Scripts\python.exe"
+# An explicit CPU pin is a request, not a fault: install_python_stack force-reinstalls the CPU wheel
+# for a cpu leaf. Resolved fresh, since $TorchIndexPinned / $CuTag are assigned inside the
+# dependency-pass branch and $null on the "dependencies up to date" run this check exists for. Exact
+# leaf only: a cu128 or rocm pin still expects a GPU.
+$_gpuCheckPinLeaf = Get-TorchIndexLeaf (Get-PinnedTorchIndexUrl)
+# A hide-all mask is a request too, and detection cannot see it: nvidia-smi ignores
+# CUDA_VISIBLE_DEVICES and the AMD arch can come from a WMI name, so the card is announced while
+# torch is meant to see nothing. Scoped to the mask governing what was announced, so an idle HIP
+# mask cannot mute a genuine NVIDIA mismatch.
+$_gpuCheckMasked = if ($_gpuCheckAnnounced -like "NVIDIA*") {
+    Test-VisibleMaskHidesAll $env:CUDA_VISIBLE_DEVICES
+} elseif ($_gpuCheckAnnounced -like "AMD*") {
+    Test-VisibleMaskHidesAll @($env:HIP_VISIBLE_DEVICES, $env:ROCR_VISIBLE_DEVICES, $env:CUDA_VISIBLE_DEVICES)
+} else { $false }
+# The Windows half of the resolved-backend exclusion: install.ps1 routes an NVIDIA host whose
+# CUDA is below 11 to the CPU index by design, then hands the tag over. $null is "did not say"
+# (an older cached installer, or a standalone update) and must still be reconciled.
+if ($_gpuCheckAnnounced -and -not $NoTorchMode -and ($_gpuCheckPinLeaf -ne "cpu") -and
+    ($InstallerTorchTag -ne "cpu") -and
+    -not $_gpuCheckMasked -and
+    -not ($env:UNSLOTH_SKIP_TORCH_GPU_CHECK -match '^\s*(?i:true|1|yes|on)\s*$') -and
+    (Test-Path -LiteralPath $_gpuCheckPy -PathType Leaf)) {
+    $_gpuVisibility = Get-TorchGpuVisibility -PythonExe $_gpuCheckPy
+    # A hybrid Intel/NVIDIA host on the XPU wheel answers False for CUDA and still runs on the GPU
+    # (_detect_hardware_locked falls through CUDA -> XPU), so reporting it would be a false alarm.
+    # Gate on what the probe SAW, not the wheel label: a +xpu wheel with a broken Intel runtime
+    # falls to CPU like the hosts this exists for, and must be reported.
+    if ($_gpuVisibility.Answered -and -not $_gpuVisibility.SeesGpu -and
+        -not $_gpuVisibility.SeesXpu) {
+        $_gpuCheckHip = if ($_gpuVisibility.Hip) { $_gpuVisibility.Hip } else { "none" }
+        # An Intel announcement is reported only once BOTH answers are False, so naming torch.cuda
+        # alone there would state something the run did not check.
+        $_gpuCheckApi = if ($_gpuCheckAnnounced -like "Intel*") {
+            "torch.cuda.is_available() and torch.xpu.is_available() are False"
+        } else { "torch.cuda.is_available() is False" }
+        step "gpu check" "PyTorch cannot see the $_gpuCheckAnnounced reported above" "Red"
+        substep "$_gpuCheckApi in $VenvDir" "Red"
+        substep "torch $($_gpuVisibility.TorchVersion), device_count $($_gpuVisibility.DeviceCount), torch.version.hip $_gpuCheckHip" "Red"
+        # Name the symptom, so the user does not file it as a second, separate bug.
+        substep "PyTorch training and GPU inference are unavailable; chat and GGUF still work." "Red"
+        substep "If the Live monitor shows VRAM `"--`" and `"No visible GPU`", that is this, not a second bug." "Red"
+        substep "Please report the two lines above at https://github.com/unslothai/unsloth/issues" "Red"
+    } elseif (-not $_gpuVisibility.Answered) {
+        # Quiet when TORCH is absent: nothing to reconcile, and a warning would be noise on every
+        # update of a GGUF-only install. Only that one message, matched with the closing quote
+        # CPython puts around the module name: an installed torch that fails to import over a
+        # missing transitive dep falls to CPU too, so it must not be swallowed with it.
+        if (-not ($_gpuVisibility.Error -match "No module named 'torch'")) {
+            substep "[WARN] could not check whether PyTorch sees this GPU: $($_gpuVisibility.Error)" "Yellow"
+        }
+    }
 }
 
 # ── Pre-install transformers 5.x into .venv_t5_530/, .venv_t5_550/, and .venv_t5_510/ ──
