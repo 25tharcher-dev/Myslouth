@@ -1,4 +1,22 @@
-"""Contracts for the host-integrated Linux AppImage release path."""
+"""Contracts for the host-integrated Linux AppImage release path.
+
+The release ships exactly one AppImage and it is the THIN one, per #7953.
+
+The portable bundle carries the whole GTK/WebKit closure, which is what an
+immutable distro needs (SteamOS has no libwebkit2gtk-4.1 and no apt), but it is
+not ready to be the only AppImage: AppRun puts the bundle first on
+LD_LIBRARY_PATH, so host libraries loaded afterwards resolve their own
+dependencies out of the 22.04 bundle. Measured on ubuntu-24.04, which is Linux
+Mint 22 Wilma's base, against the real artifact:
+
+    host libcurl-gnutls.so.4 -> undefined symbol:
+        nghttp2_option_set_no_rfc9113_leading_and_trailing_ws_validation
+    host libGLX_mesa.so.0    -> libstdc++.so.6: version `GLIBCXX_3.4.32' not found
+        (required by libLLVM.so.20.1)
+
+The first is #7953 verbatim. build-portable-appimage.sh stays in the tree with
+its own tests; nothing in the release path calls it.
+"""
 
 import os
 import shlex
@@ -24,7 +42,7 @@ def _step(name: str):
 
 
 def test_release_pins_the_appimage_builder_and_runtime_by_digest():
-    step = _step("Pin thin AppImage toolchain")
+    step = _step("Pin AppImage toolchain")
     assert step["if"] == "matrix.platform == 'ubuntu-22.04'"
     assert "/AppImage/appimagetool/releases/download/1.9.1/" in step["env"]["APPIMAGETOOL_URL"]
     assert len(step["env"]["APPIMAGETOOL_SHA256"]) == 64
@@ -43,8 +61,19 @@ def test_linux_build_repackages_the_deb_and_signs_the_final_appimage():
     assert "--bundles deb" in build["with"]["args"]
     assert '"createUpdaterArtifacts":false' in build["with"]["args"]
     assert "TAURI_SIGNING_PRIVATE_KEY" not in build.get("env", {})
-    assert "build-thin-appimage.sh" in package["run"]
+    # Both AppImages are built, once each, from the same deb. Compare against the
+    # commands only: the step explains the split in a comment, and a naive substring
+    # check would match the explanation rather than the invocation.
+    commands = "\n".join(
+        line for line in package["run"].splitlines() if not line.strip().startswith("#")
+    )
+    assert commands.count("build-thin-appimage.sh") == 1
+    assert commands.count("build-portable-appimage.sh") == 1
+    # Only the thin one is signed and fed to the updater. Signing the portable bundle
+    # would make it an updater target and could swap a user's thin install for a
+    # different packaging without asking.
     assert 'tauri signer sign "$appimage"' in package["run"]
+    assert 'tauri signer sign "$portable"' not in package["run"]
     assert 'tauri signer sign "$appimage" > "$signature"' not in package["run"]
     assert "base64.b64decode(signature_value, validate=True)" in package["run"]
     assert "f'{appimage}.sig'" in package["run"]
@@ -82,6 +111,52 @@ def test_thin_appimage_never_injects_a_partial_desktop_runtime():
     assert "libayatana-appindicator3.so libappindicator3.so" in script
     assert "zenity --error" in script
     assert "xmessage -center" in script
+
+
+def test_release_appimage_passes_the_bundled_host_library_guard():
+    """The #7953 guard must cover what SHIPS, not merely a script in the tree.
+
+    assert_thin_appdir lives in build-thin-appimage.sh, so routing the release at a
+    different packager silently removes it: the tests below still pass because they
+    read that script's text, while the artifact users download is no longer checked.
+    Tie the two together -- whatever the release step invokes must be the packager
+    carrying the guard."""
+    package = _step("Build and sign thin Linux AppImage")
+    commands = "\n".join(
+        line for line in package["run"].splitlines() if not line.strip().startswith("#")
+    )
+
+    # Both packagers run now, so presence proves nothing -- identify them by the
+    # output each is handed. The one given "$appimage", the canonical name users
+    # download, is the one that must carry the guard; "$portable" is a separate,
+    # explicitly-named asset.
+    def _output_of(script: str) -> str:
+        body = commands.split(script, 1)[1]
+        # The invocation is a backslash-continued run of arguments; the last one is
+        # the output path.
+        args: list[str] = []
+        for line in body.splitlines():
+            args.append(line.strip().rstrip("\\").strip())
+            if not line.rstrip().endswith("\\"):
+                break
+        return args[-1]
+
+    assert "build-thin-appimage.sh" in commands and "build-portable-appimage.sh" in commands
+    assert _output_of("build-thin-appimage.sh") == '"$appimage"', (
+        "the plainly-named -Linux.AppImage must come from the packager that runs "
+        "assert_thin_appdir (#7953)"
+    )
+    assert (
+        _output_of("build-portable-appimage.sh") == '"$portable"'
+    ), "the portable bundle must not take the canonical AppImage name"
+    packager = (REPO_ROOT / "studio" / "src-tauri" / "linux" / "build-thin-appimage.sh").read_text(
+        encoding = "utf-8"
+    )
+    assert "assert_thin_appdir" in packager
+    # The specific pairing measured to break on Ubuntu 24.04 / Linux Mint 22: a
+    # bundled nghttp2 with no bundled curl, against the host's newer libcurl-gnutls.
+    for library in ("libnghttp2.so", "libcurl-gnutls.so", "libwebkit2gtk-4.1.so"):
+        assert library in packager
 
 
 def test_thin_appimage_rejects_a_bundled_host_library(tmp_path):
