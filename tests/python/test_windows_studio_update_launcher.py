@@ -87,6 +87,16 @@ def _configure_windows(
     monkeypatch.setattr(studio, "_windows_hidden_subprocess_kwargs", lambda: {})
     monkeypatch.setattr(studio, "_refresh_desktop_shortcuts", lambda **_kwargs: None)
     monkeypatch.setattr(studio, "_fail_if_install_damaged", lambda: None)
+    # The runtime gate's process scan is Windows-only, so off Windows it never runs and
+    # nothing here noticed it was unstubbed. On a real Windows host it shells out to
+    # powershell.exe through the same subprocess.run these tests replace, then reads
+    # .stdout off a fake that only carries a returncode, and every test in this file
+    # dies before reaching what it meant to assert.
+    monkeypatch.setattr(
+        studio._studio_runtime_gate,
+        "ensure_managed_environment_is_idle",
+        lambda *_args, **_kwargs: None,
+    )
     monkeypatch.setattr(studio, "STUDIO_HOME", tmp_path / "studio_home")
     for name in (
         "SKIP_STUDIO_BASE",
@@ -576,3 +586,391 @@ def test_a_failed_move_aside_warns_that_unsloth_may_not_upgrade(
     # The backup still succeeded, so this is the move-aside failure alone.
     assert "could not back up" not in err
     assert seen["backup"] == ORIGINAL_LAUNCHER
+
+
+# ── Application Control (issue #8490) ─────────────────────────────────
+#
+# Windows can deny the generated, unsigned unsloth.exe while the signed
+# python.exe beside it still runs. The launcher --version probe is then
+# impossible, and reading that as "the update broke" rolled a perfectly good
+# install back on every single update.
+
+
+def _blocked_exe_run(interpreter_result, calls = None):
+    """subprocess.run where only the launcher is denied by policy."""
+
+    def run(argv, **kwargs):
+        if calls is not None:
+            calls.append((argv, kwargs))
+        if str(argv[0]).endswith("unsloth.exe"):
+            error = OSError(13, "An Application Control policy has blocked this file")
+            error.winerror = 1260
+            raise error
+        return interpreter_result(argv, **kwargs)
+
+    return run
+
+
+def test_a_policy_blocked_launcher_falls_back_to_the_interpreter(monkeypatch, studio, tmp_path):
+    scripts, launcher = _configure_windows(monkeypatch, studio, tmp_path)
+    monkeypatch.setattr(studio, "_run_setup_script", lambda **_kwargs: None)
+    calls = []
+    monkeypatch.setattr(
+        studio.subprocess,
+        "run",
+        _blocked_exe_run(lambda argv, **_kwargs: types.SimpleNamespace(returncode = 0), calls),
+    )
+
+    _update(studio)
+
+    assert launcher.read_bytes() == ORIGINAL_LAUNCHER
+    # A successful update cleans its recovery copies up; a rollback would keep them.
+    assert not (scripts / "unsloth.exe.update-backup").exists()
+    assert not (scripts / "unsloth.exe.update-stale").exists()
+
+    assert calls[0][0] == [str(launcher), "--version"]
+    interpreter_call = calls[1][0]
+    # Spelled out rather than imported, so an edit to the constant fails here.
+    # No -I: it implies -E and would drop every PYTHON* variable the console
+    # script honours, which the trampoline's own sys.path[:1] filter makes
+    # unnecessary.
+    assert interpreter_call == [
+        str(scripts / "python.exe"),
+        "-X",
+        "utf8",
+        "-c",
+        "import sys, os; sys.path[:1] = [x for x in sys.path[:1] if getattr(sys.flags, 'safe_path', False) or x not in ('', os.getcwd())]; "
+        "sys.argv[0] = 'unsloth'; from unsloth_cli import app; sys.exit(app())",
+        "--version",
+    ]
+    assert calls[1][1]["timeout"] == 10
+
+
+def test_a_policy_block_with_a_broken_package_still_fails(monkeypatch, studio, tmp_path):
+    """The fallback must not become a blanket "assume it worked"."""
+    scripts, launcher = _configure_windows(monkeypatch, studio, tmp_path)
+    monkeypatch.setattr(studio, "_run_setup_script", lambda **_kwargs: None)
+    monkeypatch.setattr(
+        studio.subprocess,
+        "run",
+        _blocked_exe_run(lambda argv, **_kwargs: types.SimpleNamespace(returncode = 3)),
+    )
+
+    with pytest.raises(studio.typer.Exit):
+        _update(studio)
+
+    assert launcher.read_bytes() == ORIGINAL_LAUNCHER
+    assert (scripts / "unsloth.exe.update-backup").exists()
+
+
+def test_a_policy_block_with_no_interpreter_reports_the_block(
+    monkeypatch, studio, tmp_path, capsys
+):
+    """Nothing left to ask: say what Windows said rather than inventing a cause."""
+    scripts, launcher = _configure_windows(monkeypatch, studio, tmp_path)
+    (scripts / "python.exe").unlink()
+    monkeypatch.setattr(
+        studio, "_run_setup_script", lambda **_kwargs: launcher.write_bytes(b"MZ-new")
+    )
+    monkeypatch.setattr(
+        studio.subprocess,
+        "run",
+        _blocked_exe_run(lambda argv, **_kwargs: types.SimpleNamespace(returncode = 0)),
+    )
+
+    with pytest.raises(studio.typer.Exit):
+        _update(studio)
+
+    assert "Application Control policy" in capsys.readouterr().err
+
+
+def test_an_ordinary_launcher_oserror_is_still_a_failure(monkeypatch, studio, tmp_path):
+    """Parity guard: only 1260 takes the new path, everything else is unchanged."""
+    scripts, launcher = _configure_windows(monkeypatch, studio, tmp_path)
+    monkeypatch.setattr(studio, "_run_setup_script", lambda **_kwargs: None)
+    interpreter_calls = []
+
+    def run(argv, **_kwargs):
+        if str(argv[0]).endswith("unsloth.exe"):
+            error = OSError(13, "Access is denied")
+            error.winerror = 5
+            raise error
+        interpreter_calls.append(argv)
+        return types.SimpleNamespace(returncode = 0)
+
+    monkeypatch.setattr(studio.subprocess, "run", run)
+
+    with pytest.raises(studio.typer.Exit):
+        _update(studio)
+
+    assert interpreter_calls == [], "a non-policy error must not consult the interpreter"
+    assert launcher.read_bytes() == ORIGINAL_LAUNCHER
+    assert (scripts / "unsloth.exe.update-backup").exists()
+
+
+def test_the_policy_block_helper_only_matches_1260(studio):
+    blocked = OSError(13, "blocked")
+    blocked.winerror = 1260
+    assert studio._is_application_control_block(blocked)
+
+    denied = OSError(13, "denied")
+    denied.winerror = 5
+    assert not studio._is_application_control_block(denied)
+
+    # POSIX OSError has no winerror at all.
+    assert not studio._is_application_control_block(OSError(13, "denied"))
+
+
+def test_a_quarantined_away_launcher_falls_back_to_the_interpreter(monkeypatch, studio, tmp_path):
+    """Quarantine removes the unsigned stub rather than denying it.
+
+    There is then nothing to run and nothing to put back, and reading that as a
+    broken update rolls a good one back exactly as the denial case did. The
+    launcher stays gone, which is fine: nothing executes it any more.
+    """
+    scripts, launcher = _configure_windows(monkeypatch, studio, tmp_path, launcher = None)
+    monkeypatch.setattr(studio, "_run_setup_script", lambda **_kwargs: None)
+    calls = []
+    monkeypatch.setattr(studio.subprocess, "run", _successful_version_run(calls))
+
+    _update(studio)
+
+    assert not launcher.exists()
+    assert not (scripts / "unsloth.exe.update-backup").exists()
+    # Only the interpreter was asked; there was no file to probe.
+    assert [call[0][0] for call in calls] == [str(scripts / "python.exe")]
+
+
+def test_a_quarantined_away_launcher_with_a_broken_package_still_fails(
+    monkeypatch, studio, tmp_path
+):
+    """Parity guard: absence excuses the launcher, never the update."""
+    _configure_windows(monkeypatch, studio, tmp_path, launcher = None)
+    monkeypatch.setattr(studio, "_run_setup_script", lambda **_kwargs: None)
+    monkeypatch.setattr(
+        studio.subprocess,
+        "run",
+        lambda argv, **_kwargs: types.SimpleNamespace(returncode = 3),
+    )
+
+    with pytest.raises(studio.typer.Exit):
+        _update(studio)
+
+
+def test_a_restorable_launcher_is_restored_before_the_interpreter_is_asked(
+    monkeypatch, studio, tmp_path
+):
+    """Absence is only excused once recovery has failed.
+
+    A healthy CLI must not let a launcher that could have been put back stay
+    missing, or an ordinary no-op update on an unpoliced machine would quietly
+    strip the console script.
+    """
+    scripts, launcher = _configure_windows(monkeypatch, studio, tmp_path)
+    monkeypatch.setattr(studio, "_run_setup_script", lambda **_kwargs: None)
+    monkeypatch.setattr(studio.subprocess, "run", _successful_version_run())
+
+    _update(studio)
+
+    assert launcher.read_bytes() == ORIGINAL_LAUNCHER
+
+
+def test_the_package_answers_for_a_quarantined_console_script(monkeypatch, studio, tmp_path):
+    """What `studio run` checks instead of the deleted stub, and only on Windows.
+
+    ``python.exe`` here is a plain file, so the import probe cannot run and the
+    on-disk layout is what answers -- the deliberate fallback for an interpreter
+    that produces no verdict at all.
+    """
+    scripts = tmp_path / "Scripts"
+    site_packages = tmp_path / "Lib" / "site-packages"
+    scripts.mkdir(parents = True)
+    site_packages.mkdir(parents = True)
+    python = scripts / "python.exe"
+    python.write_bytes(b"python")
+
+    monkeypatch.setattr(studio.platform, "system", lambda: "Windows")
+    assert not studio._managed_cli_package_present(python)
+
+    (site_packages / "unsloth_cli").mkdir()
+    assert studio._managed_cli_package_present(python)
+
+    # An editable install leaves a .pth and no unsloth_cli/ here.
+    (site_packages / "unsloth_cli").rmdir()
+    (site_packages / "unsloth-2026.8.1.dist-info").mkdir()
+    assert studio._managed_cli_package_present(python)
+
+    # POSIX proves a CLI with the console script itself; nothing changes there.
+    monkeypatch.setattr(studio.platform, "system", lambda: "Linux")
+    assert not studio._managed_cli_package_present(python)
+
+
+@pytest.fixture(scope = "module")
+def real_venv(tmp_path_factory):
+    """A real, empty interpreter to ask, rather than a file named python.exe.
+
+    Built without pip so site-packages starts genuinely empty; the layout is
+    POSIX here, which is the point -- the check must come from the interpreter,
+    not from guessing at Lib\\site-packages.
+    """
+    root = tmp_path_factory.mktemp("managed_cli_probe") / "venv"
+    try:
+        subprocess.run(
+            [sys.executable, "-m", "venv", "--without-pip", str(root)],
+            check = True,
+            capture_output = True,
+            timeout = 300,
+        )
+    except (OSError, subprocess.SubprocessError) as exc:  # pragma: no cover
+        pytest.skip(f"could not build a probe venv: {exc}")
+    python = root / ("Scripts/python.exe" if sys.platform == "win32" else "bin/python")
+    assert python.is_file()
+    site_packages = next(iter(root.glob("lib/python*/site-packages")), None) or (
+        root / "Lib" / "site-packages"
+    )
+    return python, site_packages
+
+
+def test_orphaned_install_metadata_is_not_a_runnable_cli(monkeypatch, studio, real_venv):
+    """Metadata is not an importable package, and this gate cannot accept it.
+
+    An interrupted install, or an editable install whose checkout has since
+    moved, leaves an ``unsloth-*.dist-info`` behind with nothing to import. This
+    check stands in front of the headless-public strip of .bootstrap_password,
+    so answering yes here lands exactly the lockout the gate's placement exists
+    to prevent: a public Studio with no login page and no recovery credential.
+    """
+    python, site_packages = real_venv
+    windows_layout = python.parent.parent / "Lib" / "site-packages"
+    windows_layout.mkdir(parents = True, exist_ok = True)
+    (windows_layout / "unsloth-2026.8.1.dist-info").mkdir(exist_ok = True)
+
+    monkeypatch.setattr(studio.platform, "system", lambda: "Windows")
+    assert not (site_packages / "unsloth_cli").exists(), "the probe venv must start empty"
+    assert not studio._managed_cli_package_present(python)
+
+
+def test_an_importable_package_still_answers_for_the_quarantined_stub(
+    monkeypatch, studio, real_venv
+):
+    """The quarantine case this fallback exists for keeps working.
+
+    Same venv as above, now with something the interpreter can actually resolve.
+    """
+    python, site_packages = real_venv
+    package = site_packages / "unsloth_cli"
+    package.mkdir(parents = True, exist_ok = True)
+    (package / "__init__.py").write_text("app = None\n", encoding = "utf-8")
+
+    monkeypatch.setattr(studio.platform, "system", lambda: "Windows")
+    assert studio._managed_cli_package_present(python)
+
+    # And POSIX is untouched: there the console script is what gets exec'd.
+    monkeypatch.setattr(studio.platform, "system", lambda: "Linux")
+    assert not studio._managed_cli_package_present(python)
+
+
+def test_the_import_probe_scrubs_the_cwd_exactly_as_the_trampoline_does(studio):
+    """A drift here would let a checkout in the caller's cwd answer for the venv.
+
+    `-c` puts the cwd on sys.path[0]; the trampoline drops it, so a probe that
+    did not would report a CLI the launch cannot then import.
+    """
+    scrub = (
+        "import sys, os; sys.path[:1] = [x for x in sys.path[:1] "
+        "if getattr(sys.flags, 'safe_path', False) or x not in ('', os.getcwd())]; "
+    )
+    assert studio._WINDOWS_CLI_ENTRYPOINT.startswith(scrub)
+    assert studio._MANAGED_CLI_IMPORT_PROBE.startswith(scrub)
+
+
+def test_a_candidate_that_vanishes_mid_copy_does_not_stop_the_next_one(
+    monkeypatch, studio, tmp_path
+):
+    """The header check and the copy open the file separately.
+
+    Antivirus taking the first candidate in that gap says nothing about the rest,
+    and giving up there turned a recoverable install into a failed update.
+    """
+    scripts, launcher = _configure_windows(monkeypatch, studio, tmp_path, launcher = None)
+    backup = scripts / "unsloth.exe.update-backup"
+    legacy = scripts / "unsloth.exe.deleteme"
+    backup.write_bytes(b"MZ-backup")
+    legacy.write_bytes(ORIGINAL_LAUNCHER)
+
+    real_copy = studio._WindowsLauncherUpdateTransaction._atomic_copy
+
+    def flaky_copy(source, destination):
+        if source == backup:
+            raise OSError(5, "Access is denied")
+        return real_copy(source, destination)
+
+    monkeypatch.setattr(
+        studio._WindowsLauncherUpdateTransaction, "_atomic_copy", staticmethod(flaky_copy)
+    )
+    monkeypatch.setattr(studio, "_run_setup_script", lambda **_kwargs: None)
+    monkeypatch.setattr(studio.subprocess, "run", _successful_version_run())
+
+    _update(studio)
+
+    assert launcher.read_bytes() == ORIGINAL_LAUNCHER, "the second candidate was never tried"
+
+
+def test_every_candidate_failing_is_still_an_error(monkeypatch, studio, tmp_path, capsys):
+    """Parity guard: trying them all must not become swallowing them all."""
+    scripts, launcher = _configure_windows(monkeypatch, studio, tmp_path, launcher = None)
+    (scripts / "unsloth.exe.update-backup").write_bytes(b"MZ-backup")
+
+    def always_fails(source, destination):
+        raise OSError(5, "Access is denied")
+
+    monkeypatch.setattr(
+        studio._WindowsLauncherUpdateTransaction, "_atomic_copy", staticmethod(always_fails)
+    )
+    monkeypatch.setattr(studio, "_run_setup_script", lambda **_kwargs: None)
+    monkeypatch.setattr(studio.subprocess, "run", _successful_version_run())
+
+    with pytest.raises(studio.typer.Exit):
+        _update(studio)
+
+    assert "could not recover" in capsys.readouterr().err
+
+
+def test_an_unrecoverable_launcher_keeps_its_recovery_copies(monkeypatch, studio, tmp_path):
+    """Judged healthy through the interpreter is not the same as repaired.
+
+    When every restore attempt failed, the copies are the only material a later
+    run has. Deleting them on the way out of a "successful" update would make the
+    next one unrecoverable.
+    """
+    scripts, launcher = _configure_windows(monkeypatch, studio, tmp_path, launcher = None)
+    backup = scripts / "unsloth.exe.update-backup"
+    backup.write_bytes(ORIGINAL_LAUNCHER)
+
+    def always_fails(source, destination):
+        raise OSError(5, "Access is denied")
+
+    monkeypatch.setattr(
+        studio._WindowsLauncherUpdateTransaction, "_atomic_copy", staticmethod(always_fails)
+    )
+    monkeypatch.setattr(studio, "_run_setup_script", lambda **_kwargs: None)
+    monkeypatch.setattr(studio.subprocess, "run", _successful_version_run())
+
+    with pytest.raises(studio.typer.Exit):
+        _update(studio)
+
+    assert backup.exists(), "the only recovery copy was deleted"
+
+
+def test_a_restored_launcher_still_cleans_up(monkeypatch, studio, tmp_path):
+    """Parity guard: keeping copies must not become never cleaning up."""
+    scripts, launcher = _configure_windows(monkeypatch, studio, tmp_path)
+    monkeypatch.setattr(studio, "_run_setup_script", lambda **_kwargs: None)
+    monkeypatch.setattr(studio.subprocess, "run", _successful_version_run())
+
+    _update(studio)
+
+    assert launcher.read_bytes() == ORIGINAL_LAUNCHER
+    assert not (scripts / "unsloth.exe.update-backup").exists()
+    assert not (scripts / "unsloth.exe.update-stale").exists()
+    assert not (scripts / "unsloth.exe.deleteme").exists()
