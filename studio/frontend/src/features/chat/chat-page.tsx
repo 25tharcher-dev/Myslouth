@@ -139,7 +139,7 @@ import {
   isExternalModelId,
   parseExternalModelId,
 
-  providerModelSupportsStudioTools,
+  providerStudioToolsEnabled,
 } from "./external-providers";
 import { useChatModelRuntime } from "./hooks/use-chat-model-runtime";
 import type { SelectedModelInput } from "./hooks/use-chat-model-runtime";
@@ -184,6 +184,7 @@ import {
   SharedComposer,
 } from "./shared-composer";
 import { BypassPermissionsConfirmDialog } from "./bypass-permissions-menu-item";
+import { LocalToolsNoticeDialog } from "./local-tools-notice-dialog";
 import {
   CHAT_CODE_TOOLS_ENABLED_KEY,
   CHAT_IMAGE_TOOLS_ENABLED_KEY,
@@ -2213,11 +2214,18 @@ export function ChatPage({
     const storedWebFetchToolsEnabled = loadOptionalBool(
       CHAT_WEB_FETCH_TOOLS_ENABLED_KEY,
     );
-    const nextToolsEnabled = supportsBuiltinWebSearch
-      ? isKimi
-        ? false
-        : (storedToolsEnabled ?? searchOnByDefault)
-      : false;
+    // a self-hosted connection runs Search and Code locally, so its saved pill
+    // state must survive even though it ships no provider-side builtin.
+    const studioToolsEnabled = providerStudioToolsEnabled(
+      provider,
+      selection.modelId,
+    );
+    const nextToolsEnabled =
+      supportsBuiltinWebSearch || studioToolsEnabled
+        ? isKimi
+          ? false
+          : (storedToolsEnabled ?? searchOnByDefault)
+        : false;
     useChatRuntimeStore.setState({
       supportsReasoning: reasoningCaps.supportsReasoning,
       reasoningAlwaysOn: reasoningCaps.reasoningAlwaysOn,
@@ -2233,19 +2241,16 @@ export function ChatPage({
           : true
         : state.reasoningEnabled,
       supportsPreserveThinking: false,
-      supportsTools:
-        providerModelSupportsStudioTools(
-          provider?.providerType,
-          selection.modelId,
-        ) === true,
+      supportsTools: studioToolsEnabled,
       supportsBuiltinWebSearch,
       supportsBuiltinCodeExecution,
       supportsBuiltinImageGeneration,
       supportsBuiltinWebFetch,
       toolsEnabled: nextToolsEnabled,
-      codeToolsEnabled: supportsBuiltinCodeExecution
-        ? (storedCodeToolsEnabled ?? false)
-        : false,
+      codeToolsEnabled:
+        supportsBuiltinCodeExecution || studioToolsEnabled
+          ? (storedCodeToolsEnabled ?? false)
+          : false,
       imageToolsEnabled: supportsBuiltinImageGeneration
         ? (storedImageToolsEnabled ?? false)
         : false,
@@ -2756,11 +2761,17 @@ export function ChatPage({
         const storedWebFetchToolsEnabled = loadOptionalBool(
           CHAT_WEB_FETCH_TOOLS_ENABLED_KEY,
         );
-        const nextToolsEnabled = supportsBuiltinWebSearch
-          ? isKimi
-            ? false
-            : (storedToolsEnabled ?? searchOnByDefault)
-          : false;
+        // mirror of the sibling effect: a self-hosted connection runs these locally.
+        const studioToolsEnabled = providerStudioToolsEnabled(
+          selectedProvider,
+          selectedExternal?.modelId,
+        );
+        const nextToolsEnabled =
+          supportsBuiltinWebSearch || studioToolsEnabled
+            ? isKimi
+              ? false
+              : (storedToolsEnabled ?? searchOnByDefault)
+            : false;
         useChatRuntimeStore.setState({
           activeGgufVariant: null,
           ggufContextLength: null,
@@ -2786,19 +2797,16 @@ export function ChatPage({
               : true
             : store.reasoningEnabled,
           supportsPreserveThinking: false,
-          supportsTools:
-            providerModelSupportsStudioTools(
-              selectedProvider?.providerType,
-              selectedExternal?.modelId,
-            ) === true,
+          supportsTools: studioToolsEnabled,
           supportsBuiltinWebSearch,
           supportsBuiltinCodeExecution,
           supportsBuiltinImageGeneration,
           supportsBuiltinWebFetch,
           toolsEnabled: nextToolsEnabled,
-          codeToolsEnabled: supportsBuiltinCodeExecution
-            ? (storedCodeToolsEnabled ?? false)
-            : false,
+          codeToolsEnabled:
+            supportsBuiltinCodeExecution || studioToolsEnabled
+              ? (storedCodeToolsEnabled ?? false)
+              : false,
           imageToolsEnabled: supportsBuiltinImageGeneration
             ? (storedImageToolsEnabled ?? false)
             : false,
@@ -3294,6 +3302,8 @@ export function ChatPage({
           render their own copy and the shared-composer menu would have none. It
           also portals to body, so gate it on `active` like the tour above. */}
       {active && <BypassPermissionsConfirmDialog />}
+      {/* single app-level mount because both composers access store state */}
+      {active && <LocalToolsNoticeDialog />}
       <div className="relative flex min-h-0 min-w-0 flex-1 basis-0 flex-col overflow-hidden">
         <NativeModelDropOverlay state={nativeModelDropState} />
         {/* Fade under the top bar so messages dissolve as they scroll

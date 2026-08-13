@@ -56,7 +56,8 @@ import {
   loadExternalProviders,
   parseExternalModelId,
 
-  providerModelSupportsStudioTools,
+  providerLocalToolsEnabled,
+  providerStudioToolsEnabled,
   providerModelSupportsVision,
   supportsProviderPromptCacheTtl,
   supportsProviderPromptCaching,
@@ -4012,11 +4013,10 @@ export function createOpenAIStreamAdapter(
           )
         : null;
 
-      const externalUsesStudioTools =
-        providerModelSupportsStudioTools(
-          externalProvider?.providerType,
-          externalSelection?.modelId,
-        ) === true;
+      const externalUsesStudioTools = providerStudioToolsEnabled(
+        externalProvider,
+        externalSelection?.modelId,
+      );
 
       const supportsStudioToolsForThisTurn = isExternalRequest
         ? externalUsesStudioTools
@@ -4101,6 +4101,26 @@ export function createOpenAIStreamAdapter(
             externalSelection.modelId,
             externalProvider.baseUrl,
           ),
+      );
+      // a self-hosted connection runs web_search, python and terminal on this machine.
+      const externalLocalToolsEnabled = providerLocalToolsEnabled(
+        externalProvider,
+      );
+      const localWebSearchEnabledForThisTurn = Boolean(
+        externalLocalToolsEnabled && externalSelection && toolsEnabled,
+      );
+      const localCodeEnabledForThisTurn = Boolean(
+        externalLocalToolsEnabled && externalSelection && codeToolsEnabled,
+      );
+      // the local runtime also executes RAG and MCP calls, not only Search and Code.
+      const localToolRuntimeForThisTurn = Boolean(
+        externalLocalToolsEnabled &&
+          externalSelection &&
+          (toolsEnabled ||
+            codeToolsEnabled ||
+            mcpEnabledForChat ||
+            ragEnabled ||
+            projectRagEnabled),
       );
       // Fetch pill is independent of Search (Anthropic bills web_fetch
       // separately). Sourced from `webFetchToolsEnabled`; on providers
@@ -4808,10 +4828,12 @@ export function createOpenAIStreamAdapter(
           tools: {
             search:
               webSearchEnabledForThisTurn ||
+              localWebSearchEnabledForThisTurn ||
               (!isExternalRequest && supportsTools && toolsEnabled),
             fetch: webFetchEnabledForThisTurn,
             code:
               codeExecEnabledForThisTurn ||
+              localCodeEnabledForThisTurn ||
               (!isExternalRequest && supportsTools && codeToolsEnabled),
             images: imageGenerationEnabledForThisTurn,
             mcp:
@@ -5047,6 +5069,7 @@ export function createOpenAIStreamAdapter(
                       ? {}
                       : { confirm_tool_calls: permissionMode === "ask" }),
                     bypass_permissions: bypassPermissions,
+                    nudge_tool_calls: runtime.nudgeToolCalls,
                     max_tool_calls_per_message: runtime.maxToolCallsPerMessage,
                     tool_call_timeout:
                       runtime.toolCallTimeout >= 9999
@@ -5088,11 +5111,16 @@ export function createOpenAIStreamAdapter(
                 : webSearchEnabledForThisTurn ||
                     webFetchEnabledForThisTurn ||
                     codeExecEnabledForThisTurn ||
-                    imageGenerationEnabledForThisTurn
+                    imageGenerationEnabledForThisTurn ||
+                    localWebSearchEnabledForThisTurn ||
+                    localCodeEnabledForThisTurn
                   ? {
                       enable_tools: true,
                       enabled_tools: [
-                        ...(webSearchEnabledForThisTurn ? ["web_search"] : []),
+                        ...(webSearchEnabledForThisTurn ||
+                        localWebSearchEnabledForThisTurn
+                          ? ["web_search"]
+                          : []),
                         ...(webFetchEnabledForThisTurn ? ["web_fetch"] : []),
                         ...(codeExecEnabledForThisTurn
                           ? ["code_execution"]
@@ -5100,12 +5128,36 @@ export function createOpenAIStreamAdapter(
                         ...(imageGenerationEnabledForThisTurn
                           ? ["image_generation"]
                           : []),
+                        ...(localCodeEnabledForThisTurn
+                          ? ["python", "terminal"]
+                          : []),
                       ],
                     }
                   : // Explicit false: an omitted field falls back to the
                     // server's tools-on default, which would bill provider
                     // server tools.
                     { enable_tools: false }),
+              // local tools need the sandbox session, thread scope and permission gate.
+              ...(localToolRuntimeForThisTurn
+                ? {
+                    ...(sandboxSessionId
+                      ? { session_id: sandboxSessionId }
+                      : {}),
+                    ...(resolvedThreadId ? { thread_id: resolvedThreadId } : {}),
+                    permission_mode: permissionMode,
+                    ...(permissionMode === "auto"
+                      ? {}
+                      : { confirm_tool_calls: permissionMode === "ask" }),
+                    bypass_permissions: bypassPermissions,
+                    auto_heal_tool_calls: runtime.autoHealToolCalls,
+                    nudge_tool_calls: runtime.nudgeToolCalls,
+                    max_tool_calls_per_message: runtime.maxToolCallsPerMessage,
+                    tool_call_timeout:
+                      runtime.toolCallTimeout >= 9999
+                        ? 9999
+                        : runtime.toolCallTimeout * 60,
+                  }
+                : {}),
               provider_id: externalProvider.id,
               provider_type: externalBackendProviderType,
               external_model: externalSelection.modelId,

@@ -2781,6 +2781,38 @@ def _permission_mode_confirm(payload) -> bool:
     return bool(getattr(payload, "stream", False))
 
 
+def _local_tool_loop_opted_out(payload, provider_type: str) -> bool:
+    """Whether a self-hosted request disabled the local loop rather than lacking it.
+
+    ``tool_choice="none"`` and a zero call budget both empty the catalog on a provider
+    that could otherwise run it. No call can happen, so the confirm-gate guard has
+    nothing to reject and the request should proceed as an ordinary completion.
+    """
+    from core.inference.external_tool_loop import local_tool_loop_supported
+
+    if not local_tool_loop_supported(provider_type):
+        return False
+    if isinstance(payload.tool_choice, str) and payload.tool_choice.strip().lower() == "none":
+        return True
+    return (
+        payload.max_tool_calls_per_message is not None and payload.max_tool_calls_per_message <= 0
+    )
+
+
+def _external_loop_permission_mode(payload) -> Optional[str]:
+    """Permission mode for the external local tool loop.
+
+    ``_fold_full_permission_into_bypass`` resolves an explicit
+    ``confirm_tool_calls=true`` with no mode to "ask", but only for requests without
+    provider routing. An external caller's opt-in would otherwise reach the loop as an
+    unset mode and default to "auto", which prompts on high-risk calls alone and so
+    silently weakens the promise to pause before every call.
+    """
+    if payload.permission_mode is None and payload.confirm_tool_calls is True:
+        return "ask"
+    return payload.permission_mode
+
+
 def _confirm_gate_needs_stream(payload) -> bool:
     """Whether Unsloth's local tool-loop confirm gate still requires stream=true.
 
@@ -2848,23 +2880,31 @@ class _TrackedCancel:
         thread_id = None,
         model = None,
         kind = "chat",
+        local_model = True,
     ):
         self.event = event
         self.keys = tuple(k for k in keys if k)
         # kind reaches the swap prompt: embeddings and raw completions have no conversation, so
         # naming them chats would offer to stop something the user never started from a thread.
         self._active = active_generations.ActiveGeneration(
-            event, thread_id = thread_id, model = model, kind = kind
+            event, thread_id = thread_id, model = model, kind = kind, local_model = local_model
         )
 
     @classmethod
-    def for_payload(cls, event: threading.Event, payload, *keys):
+    def for_payload(
+        cls,
+        event: threading.Event,
+        payload,
+        *keys,
+        local_model = True,
+    ):
         """Track the run against the conversation its request names."""
         return cls(
             event,
             *keys,
             thread_id = getattr(payload, "thread_id", None),
             model = getattr(payload, "model", None),
+            local_model = local_model,
         )
 
     def __enter__(self):
@@ -11269,6 +11309,54 @@ def _build_external_messages(
     return result
 
 
+async def _external_local_tools(payload: ChatCompletionRequest, provider_type: str) -> list[dict]:
+    """Studio tools this external request may run, or ``[]`` when it may not.
+
+    The loop only opens when the request explicitly asks for Unsloth's tool
+    runtime on a self-hosted OpenAI-compat server. ``tool_choice="none"`` and
+    caller-supplied ``tools`` both opt out: the first is an explicit "no
+    tools", the second is passthrough where the caller drives function calling.
+    """
+    from core.inference.external_tool_loop import local_tool_loop_supported
+
+    if not _explicit_studio_tool_loop_requested(payload) or payload.tools:
+        return []
+    if isinstance(payload.tool_choice, str) and payload.tool_choice.strip().lower() == "none":
+        return []
+    if payload.max_tool_calls_per_message is not None and payload.max_tool_calls_per_message <= 0:
+        return []
+    if not local_tool_loop_supported(provider_type):
+        return []
+    return await _select_request_tools(
+        payload,
+        tools_on = payload.enable_tools is True,
+        mcp_allowed = bool(payload.mcp_enabled),
+    )
+
+
+def _append_external_tool_nudge(messages: list[dict], nudge: str) -> list[dict]:
+    """Append the tool-use nudge to the leading system turn, adding one if absent.
+
+    The local path rebuilds the system prompt wholesale; here the caller's
+    system turn is already inside ``messages``, so the nudge is appended to it
+    instead of replacing it.
+    """
+    if not nudge:
+        return messages
+    head = messages[0] if messages else None
+    if not isinstance(head, dict) or head.get("role") != "system":
+        return [{"role": "system", "content": nudge}, *messages]
+    content = head.get("content")
+    merged = dict(head)
+    if isinstance(content, str):
+        merged["content"] = f"{content.rstrip()}\n\n{nudge}" if content.strip() else nudge
+    elif isinstance(content, list):
+        merged["content"] = [*content, {"type": "text", "text": nudge}]
+    else:
+        return [{"role": "system", "content": nudge}, *messages]
+    return [merged, *messages[1:]]
+
+
 async def _proxy_to_external_provider(
     payload: ChatCompletionRequest,
     request: Request,
@@ -11307,6 +11395,7 @@ async def _proxy_to_external_provider(
             detail = "Either provider_id or provider_type is required for external provider routing.",
         )
 
+    local_tools = await _external_local_tools(payload, provider_type)
     codex_studio_tool_loop = (
         provider_type == "openai_codex" and _explicit_studio_tool_loop_requested(payload)
     )
@@ -11314,6 +11403,8 @@ async def _proxy_to_external_provider(
         payload.confirm_tool_calls
         and not payload.bypass_permissions
         and not codex_studio_tool_loop
+        and not local_tools
+        and not _local_tool_loop_opted_out(payload, provider_type)
         and (
             payload.enable_tools is True
             or bool(payload.enabled_tools)
@@ -11641,6 +11732,16 @@ async def _proxy_to_external_provider(
             detail = "external_model is required when using an external provider.",
         )
 
+    if local_tools and not payload.stream:
+        raise HTTPException(
+            status_code = 400,
+            detail = openai_error_body(
+                "Local tools require stream=true on an external provider.",
+                status = 400,
+                code = "invalid_request_error",
+                param = "stream",
+            ),
+        )
     # Build messages, preserving multimodal content for vision providers
     from core.inference.providers import get_provider_info as _get_provider_info
 
@@ -11652,6 +11753,19 @@ async def _proxy_to_external_provider(
         provider_type = provider_type,
         base_url = base_url,
     )
+    if local_tools:
+        local_tool_nudge = _build_tool_action_nudge(
+            tools = local_tools,
+            model_name = model,
+            full_access = bool(payload.bypass_permissions),
+        )
+        local_tool_nudge = _apply_rag_nudge(
+            local_tool_nudge, local_tools, rag_scope = payload.rag_scope
+        )
+        chat_messages = _append_external_tool_nudge(
+            chat_messages,
+            local_tool_nudge,
+        )
     monitor_id = None
     if not getattr(request.state, "skip_api_monitor", False):
         monitor_id = api_monitor.start(
@@ -11677,32 +11791,86 @@ async def _proxy_to_external_provider(
     # `model_fields_set` tracks explicit-vs-default per request.
     _top_k_explicit = payload.top_k if "top_k" in payload.model_fields_set else None
 
+    # built once: the local tool loop re-sends these on every follow-up turn.
+    _provider_stream_kwargs = dict(
+        temperature = payload.temperature,
+        top_p = payload.top_p,
+        # max_completion_tokens covers a request that caps output without max_tokens.
+        max_tokens = _effective_max_tokens(payload),
+        presence_penalty = payload.presence_penalty,
+        top_k = _top_k_explicit,
+        enable_thinking = payload.enable_thinking,
+        reasoning_effort = payload.reasoning_effort,
+        enable_prompt_caching = payload.enable_prompt_caching,
+        compaction_threshold = payload.compaction_threshold,
+        continue_final_message = _continue_final_message(payload),
+    )
+
+    # Stop only reaches a running local tool through /inference/cancel when a proxy
+    # swallows the browser's fetch abort, so this loop's event must be registered.
+    local_cancel_event = threading.Event() if local_tools else None
+
     async def _stream():
-        gen = client.stream_chat_completion(
-            messages = chat_messages,
-            model = model,
-            temperature = payload.temperature,
-            top_p = payload.top_p,
-            # Honor max_completion_tokens when max_tokens is absent, so a
-            # provider-routed request capped only by the newer field still gets
-            # a limit instead of falling back to the provider default.
-            max_tokens = _effective_max_tokens(payload),
-            presence_penalty = payload.presence_penalty,
-            top_k = _top_k_explicit,
-            enable_thinking = payload.enable_thinking,
-            reasoning_effort = payload.reasoning_effort,
-            enabled_tools = payload.enabled_tools,
-            enable_prompt_caching = payload.enable_prompt_caching,
-            openai_code_exec_container_id = payload.openai_code_exec_container_id,
-            anthropic_code_exec_container_id = payload.anthropic_code_exec_container_id,
-            prompt_cache_ttl = payload.prompt_cache_ttl,
-            compaction_threshold = payload.compaction_threshold,
-            tools = payload.tools,
-            tool_choice = payload.tool_choice,
-            fast_mode = payload.fast_mode,
-            continue_final_message = _continue_final_message(payload),
-            stream = payload.stream,
-        )
+        cancel_scope = ExitStack()
+        if local_tools:
+            from core.inference.external_tool_loop import (
+                DEFAULT_MAX_TOOL_ITERATIONS,
+                stream_chat_completion_with_local_tools,
+            )
+            gen = stream_chat_completion_with_local_tools(
+                client,
+                messages = chat_messages,
+                model = model,
+                tools = local_tools,
+                session_id = payload.session_id,
+                thread_id = payload.thread_id,
+                max_tool_iterations = payload.max_tool_calls_per_message
+                if payload.max_tool_calls_per_message is not None
+                else DEFAULT_MAX_TOOL_ITERATIONS,
+                tool_call_timeout = payload.tool_call_timeout
+                if payload.tool_call_timeout is not None
+                else 300,
+                auto_heal_tool_calls = payload.auto_heal_tool_calls
+                if payload.auto_heal_tool_calls is not None
+                else True,
+                # same gate as the local loops, so "auto" still prompts on a high-risk call.
+                confirm_tool_calls = _permission_mode_confirm(payload)
+                and not bool(payload.bypass_permissions),
+                bypass_permissions = bool(payload.bypass_permissions),
+                permission_mode = _external_loop_permission_mode(payload),
+                disable_parallel_tool_use = payload.parallel_tool_calls is False,
+                nudge_tool_calls = payload.nudge_tool_calls,
+                rag_scope = payload.rag_scope,
+                tool_choice = payload.tool_choice,
+                cancel_event = local_cancel_event,
+                **_provider_stream_kwargs,
+            )
+        else:
+            gen = client.stream_chat_completion(
+                messages = chat_messages,
+                model = model,
+                enabled_tools = payload.enabled_tools,
+                openai_code_exec_container_id = payload.openai_code_exec_container_id,
+                anthropic_code_exec_container_id = payload.anthropic_code_exec_container_id,
+                prompt_cache_ttl = payload.prompt_cache_ttl,
+                tools = payload.tools,
+                tool_choice = payload.tool_choice,
+                fast_mode = payload.fast_mode,
+                stream = payload.stream,
+                **_provider_stream_kwargs,
+            )
+        if local_cancel_event is not None:
+            # tracked so deleting the thread stops its tools; flagged non-local so a model
+            # swap neither 409s on this stream nor cancels it.
+            cancel_scope.enter_context(
+                _TrackedCancel.for_payload(
+                    local_cancel_event,
+                    payload,
+                    payload.cancel_id,
+                    payload.session_id,
+                    local_model = False,
+                )
+            )
         try:
             sent_done = False
             stream_failed = False
@@ -11755,6 +11923,7 @@ async def _proxy_to_external_provider(
             except RuntimeError:
                 pass  # suppress httpcore asyncgen cleanup error (Python 3.13 + httpcore 1.0.x)
             await client.close()
+            cancel_scope.close()
 
     return StreamingResponse(
         _stream(),

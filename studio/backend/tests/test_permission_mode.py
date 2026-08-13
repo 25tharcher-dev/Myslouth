@@ -3211,3 +3211,95 @@ def test_auto_mode_prompts_on_dangerous_python_work(code):
 @pytest.mark.parametrize("name", _DANGEROUS_MCP)
 def test_auto_mode_prompts_on_dangerous_mcp_work(name):
     assert is_high_risk_tool_call(f"{MCP_TOOL_PREFIX}{name}", {"code": "x"}) is True
+
+
+def test_external_loop_permission_mode_keeps_the_legacy_confirm_contract():
+    # The validator only folds confirm_tool_calls=true into "ask" for requests without
+    # provider routing, so an external one would reach the loop unset and default to
+    # "auto", prompting on high-risk calls alone despite the explicit opt-in.
+    from routes.inference import _external_loop_permission_mode
+
+    def req(**kw):
+        return ChatCompletionRequest(messages = [{"role": "user", "content": "hi"}], **kw)
+
+    external = req(
+        confirm_tool_calls = True,
+        enable_tools = True,
+        provider_type = "vllm",
+        stream = True,
+    )
+    assert external.permission_mode is None
+    assert _external_loop_permission_mode(external) == "ask"
+    # An explicit mode always wins, and a request that never opted in stays unset.
+    assert (
+        _external_loop_permission_mode(
+            req(confirm_tool_calls = True, permission_mode = "auto", provider_type = "vllm")
+        )
+        == "auto"
+    )
+    assert _external_loop_permission_mode(req(provider_type = "vllm")) is None
+    assert (
+        _external_loop_permission_mode(req(confirm_tool_calls = False, provider_type = "vllm")) is None
+    )
+
+
+def test_external_stream_is_absent_from_the_model_swap_snapshot():
+    # /active-generations names the chats a swap would interrupt; a swap leaves an
+    # external stream running, so listing it would prompt to stop it for nothing.
+    import threading
+
+    from routes.inference import _TrackedCancel
+    from state import active_generations
+
+    event = threading.Event()
+    payload = ChatCompletionRequest(
+        messages = [{"role": "user", "content": "hi"}],
+        thread_id = "T",
+        provider_type = "vllm",
+    )
+    with _TrackedCancel.for_payload(event, payload, "cancel-1", local_model = False):
+        assert all(e["thread_id"] != "T" for e in active_generations.snapshot())
+        # deletion reads the registry directly, so it still reaches the run
+        assert active_generations.cancel_thread("T") == 1
+
+
+def test_external_stream_is_tracked_but_not_counted_as_local():
+    # It must stay cancellable by thread deletion while staying invisible to the
+    # model-swap guard, which assumes every entry decodes on the local llama server.
+    import threading
+
+    from routes.inference import _CANCEL_REGISTRY, _TrackedCancel
+    from state import active_generations
+
+    event = threading.Event()
+    payload = ChatCompletionRequest(
+        messages = [{"role": "user", "content": "hi"}],
+        thread_id = "T",
+        provider_type = "vllm",
+    )
+    before = active_generations.count()
+    with _TrackedCancel.for_payload(event, payload, "cancel-1", "session-1", local_model = False):
+        assert event in _CANCEL_REGISTRY["cancel-1"]
+        assert active_generations.count() == before
+        assert "T" not in active_generations.active_thread_ids()
+        # deleting the thread still has to stop it
+        assert active_generations.cancel_thread("T") == 1
+        assert event.is_set()
+    assert "cancel-1" not in _CANCEL_REGISTRY
+
+
+def test_explicit_tool_opt_out_does_not_trip_the_confirm_guard():
+    # tool_choice="none" and a zero budget empty the catalog on a provider that could
+    # run the loop, so no call can happen and the request is an ordinary completion.
+    from routes.inference import _local_tool_loop_opted_out
+
+    def req(**kw):
+        return ChatCompletionRequest(messages = [{"role": "user", "content": "hi"}], **kw)
+
+    assert _local_tool_loop_opted_out(req(tool_choice = "none"), "vllm") is True
+    assert _local_tool_loop_opted_out(req(max_tool_calls_per_message = 0), "ollama") is True
+    # a provider that cannot run the loop is still rejected by the guard.
+    assert _local_tool_loop_opted_out(req(tool_choice = "none"), "openai") is False
+    # a request that did not opt out is unaffected.
+    assert _local_tool_loop_opted_out(req(), "vllm") is False
+    assert _local_tool_loop_opted_out(req(tool_choice = "auto"), "vllm") is False
